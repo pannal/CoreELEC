@@ -1,8 +1,18 @@
+666.21.3.8-p3i.4
+- Stop GUI captures mixing two Kodi frames when a page flip lands during the copy.
+- Keep idle GUI capture CPU at the stock level: compare a sample before copying.
+- Never publish a torn copy; keep the last frame and back off retries.
+- Back off failed capture-ahead copies and stop them when the viewer stops asking.
+- Reject copies that a refresh-rate change during the copy could have torn.
+
 666.21.3.8-p3i.3
 - Add optional experimental decoded SDR video composition, disabled by default.
 - Bound short framebuffer writes without shortening client reads.
 - Refuse empty passwords when authentication is enabled.
-- Stop automatic restarts after unsupported video capture.
+- Compose only video the kernel reports as SDR; show the GUI over black otherwise.
+- Show the GUI over black for compressed or untransformable video.
+- Skip updates on transient capture errors and wait for Kodi's GUI lease.
+- Stop automatic restarts only for permanently unsupported video capture.
 
 666.21.3.8-p3i.2
 - Use a 1080p Kodi GUI during FBDEV VNC sessions.
