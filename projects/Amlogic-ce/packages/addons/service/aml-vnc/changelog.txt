@@ -1,3 +1,7 @@
+666.21.3.8-p3i.4
+- Stop GUI captures mixing two Kodi frames when a page flip lands during the copy.
+- Keep idle GUI capture CPU at the stock level: compare a sample before copying.
+
 666.21.3.8-p3i.3
 - Add optional experimental decoded SDR video composition, disabled by default.
 - Bound short framebuffer writes without shortening client reads.

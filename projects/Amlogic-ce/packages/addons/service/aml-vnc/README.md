@@ -78,3 +78,34 @@ cohort. The server core is a candidate for dtechsrv/aml-vnc-server after that
 qualification; the standalone short-write fix belongs with LibVNCServer and
 can then be dropped from CoreELEC. Kodi already supplies the lease, and this
 RFB addon does not require Jellyfin changes.
+
+# FBDEV page-flip guard
+
+Kodi's Mali FBDEV surface is double-buffered by panning: it renders into the
+hidden page, pans to it at vsync, and then starts re-rendering the page that
+was just hidden. The original capture copied the visible page from the live
+mapping without rechecking the pan offset, so a flip during the copy produced a
+frame with old and newer rows mixed together.
+
+`004-fbdev-page-flip-guard.patch` accepts a GUI or video-composition capture
+only if the pan offset was unchanged for the whole copy. Four threads copy row
+chunks (128-byte NEON bursts on arm32, otherwise memcpy) while the caller polls
+`FBIOGET_VSCREENINFO`. Polls must be less than 0.75 of the refresh period
+(from `/sys/class/display/mode`) apart. Pans are vsync-locked, so a
+flip-and-back cannot hide between polls. A raced copy is abandoned within one
+poll and retried.
+
+To keep the retries off the viewer's critical path, GUI mode keeps a guarded
+copy ready in a helper thread while no update request is pending. It uses two
+buffers and refreshes when the ready frame is half the update interval old.
+Video-composition captures and misses use the synchronous guarded copy, which
+retries up to 4 times. After 8 consecutive skipped updates it accepts one
+unguarded copy so the stream cannot stall. A stats line every 60 s logs stable,
+raced, skipped and unguarded captures, copy time and the poll gap.
+
+On an AM6B+ with the FFV1 numbered fixture, stock produced 0–27 mixed frames
+per 60–90 s run at 720p60 and 1080p60. The guard produced none across 720p60,
+1080p60, 1080p24 and 2160p24 GUI, video and seek/menu soak runs, at equal or
+better frame rates. At 1080p60 the copy takes 12–14 ms of the 16.7 ms
+window. Heavier memory load can still force skipped or unguarded updates. The
+effect of the background copies on playback has not been measured.
