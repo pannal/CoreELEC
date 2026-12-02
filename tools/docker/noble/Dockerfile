@@ -41,7 +41,9 @@ RUN rm -rf /var/lib/apt/lists/*
 RUN update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-13 100 \
     --slave /usr/bin/cpp cpp /usr/bin/cpp-13 \
     --slave /usr/bin/g++ g++ /usr/bin/g++-13 \
-    --slave /usr/bin/gcov gcov /usr/bin/gcov-13
+    --slave /usr/bin/gcov gcov /usr/bin/gcov-13 \
+    --slave /usr/bin/cc cc /usr/bin/gcc \
+    --slave /usr/bin/c++ c++ /usr/bin/g++
 RUN update-alternatives --config gcc
 
 USER docker
