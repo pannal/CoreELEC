@@ -46,6 +46,13 @@ SHARE_VERIFY_SECONDS = 30
 SHARE_CLIENT_TIMEOUT = 5
 # The PHY reports a few CRC errors while the link trains, even at good timings.
 SHARE_LINK_SETTLE_SECONDS = 1.5
+# Large echoes give every candidate receive traffic even while the share's TCP is backed off.
+SHARE_PING_COUNT = 100
+SHARE_PING_BYTES = 1400
+SHARE_PING_INTERVAL = 0.02
+SHARE_PING_MIN_REPLIES = 90
+SHARE_RESUME_SECONDS = 60
+SHARE_RESUME_BYTES = 4 * 1024 ** 2
 SHARE_COARSE = tuple(range(2, 32, 4))
 
 
@@ -140,6 +147,56 @@ def onboard_route(route, name):
     return (bool(fields) and fields[0] != 'local' and 'dev' in fields and
             fields.index('dev') + 1 < len(fields) and
             fields[fields.index('dev') + 1] == name)
+
+
+def icmp_checksum(data):
+    if len(data) % 2:
+        data += b'\0'
+    total = sum(struct.unpack('!%dH' % (len(data) // 2), data))
+    total = (total >> 16) + (total & 0xffff)
+    total += total >> 16
+    return ~total & 0xffff
+
+
+def icmp_burst(address, device, cancel, count=SHARE_PING_COUNT, size=SHARE_PING_BYTES,
+               interval=SHARE_PING_INTERVAL):
+    """Send large echo requests through one device; return how many intact replies came back."""
+    ident = secrets.randbelow(0xffff) + 1
+    payload = secrets.token_bytes(size)
+    replies = set()
+    with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode() + b'\0')
+        sock.setblocking(False)
+        sent = 0
+        next_send = time.monotonic()
+        deadline = next_send + count * interval + 1
+        while True:
+            if cancel.is_set():
+                raise Cancelled('Calibration cancelled')
+            now = time.monotonic()
+            if now >= deadline:
+                return len(replies)
+            if sent < count and now >= next_send:
+                header = struct.pack('!BBHHH', 8, 0, 0, ident, sent)
+                header = struct.pack('!BBHHH', 8, 0, icmp_checksum(header + payload), ident, sent)
+                try:
+                    sock.sendto(header + payload, (address, 0))
+                except OSError:
+                    pass
+                sent += 1
+                next_send = now + interval
+            wake = next_send if sent < count else deadline
+            readable, _, _ = select.select([sock], [], [], max(0, min(wake, deadline) - now))
+            while readable:
+                try:
+                    packet = sock.recv(65535)
+                except (BlockingIOError, InterruptedError):
+                    break
+                icmp = packet[(packet[0] & 15) * 4:]
+                if len(icmp) >= 8:
+                    kind, _, _, echo_ident, sequence = struct.unpack('!BBHHH', icmp[:8])
+                    if kind == 0 and echo_ident == ident and icmp[8:] == payload:
+                        replies.add(sequence)
 
 
 def choose_window(clean, previous=None):
@@ -926,8 +983,28 @@ class ShareJob(Job):
                 raise Cancelled('Calibration cancelled')
             self.check()
 
+    def echo_clean(self, index):
+        """True when echoes came back intact, False on loss/CRC, None without replies."""
+        if self.address is None:
+            return None
+        before = self.adapter.counters()
+        replies = icmp_burst(self.address, self.adapter.name, self.cancel)
+        self.check()
+        delta = counter_delta(before, self.adapter.counters())
+        if any(value for key, value in delta.items() if key.startswith('crc:')):
+            self.update({'candidate': index, 'activity': None,
+                         'candidate_error': 'CRC errors detected; skipping this setting'})
+            return False
+        if replies == 0:
+            return None
+        if replies < SHARE_PING_MIN_REPLIES:
+            self.update({'candidate': index, 'activity': None,
+                         'candidate_error': 'Packets were lost at this setting'})
+            return False
+        return True
+
     def screen(self, index):
-        """Apply one candidate; clean means share traffic arrived without CRC errors."""
+        """Apply one candidate; clean means intact echoes or share traffic without CRC errors."""
         self.adapter.write('set ' + str(index))
         try:
             self.wait_ready(poll=self.check)
@@ -935,6 +1012,9 @@ class ShareJob(Job):
             self.update({'candidate': index, 'candidate_error': str(error)})
             return False
         self.settle()
+        echoed = self.echo_clean(index)
+        if echoed is False:
+            return False
         before = self.adapter.counters()
         client = self.client_bytes
         started = time.monotonic()
@@ -955,16 +1035,39 @@ class ShareJob(Job):
                 self.update({'activity': None})
                 return True
             if elapsed >= SHARE_SCREEN_SECONDS:
+                if echoed:
+                    # The share's TCP may still be backed off; verification waits for it.
+                    self.update({'activity': None})
+                    return True
                 if received == 0:
                     self.starved += 1
                 self.update({'candidate': index, 'activity': None,
                              'candidate_error': 'Too little share traffic at this setting'})
                 return False
 
+    def wait_for_share(self):
+        """Let a backed-off share connection resume before measuring it."""
+        before = self.adapter.counters()
+        client = self.client_bytes
+        deadline = time.monotonic() + SHARE_RESUME_SECONDS
+        self.update({'activity': 'connecting'})
+        try:
+            while self.client_bytes - client < SHARE_RESUME_BYTES:
+                if self.cancel.wait(0.2):
+                    raise Cancelled('Calibration cancelled')
+                self.check()
+                self.reject_corruption(before)
+                if time.monotonic() >= deadline:
+                    raise Inconclusive('Kodi could not read the share; nothing was changed',
+                                       reason='no_traffic')
+        finally:
+            self.update({'activity': None})
+
     def verify(self, index):
         self.adapter.write('set ' + str(index))
         self.wait_ready(poll=self.check)
         self.settle()
+        self.wait_for_share()
         source = self.adapter.address()
         before = self.adapter.counters()
         client = self.client_bytes
