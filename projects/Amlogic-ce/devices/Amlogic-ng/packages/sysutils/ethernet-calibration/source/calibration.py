@@ -890,8 +890,10 @@ class ShareJob(Job):
                                reason='no_traffic')
 
     def wait_for_client(self):
+        # Only require that the add-on is reporting; a broken current timing can leave it
+        # with no bytes yet, and trying other timings is what makes the reads flow.
         deadline = time.monotonic() + 10
-        while self.client_seen is None or self.client_bytes <= 0:
+        while self.client_seen is None:
             if self.cancel.wait(0.2):
                 raise Cancelled('Calibration cancelled')
             if time.monotonic() >= deadline:
