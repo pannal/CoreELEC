@@ -1818,6 +1818,8 @@ class ShareAdapter(FakeAdapter):
         self.clock, self.good, self.rate = clock, set(good), rate
         self.crc = 0
         self.generation = 0
+        self.link_noise = 0
+        self.set_at = 0
 
     def capabilities(self):
         return dict(super().capabilities(), generation=self.generation)
@@ -1826,10 +1828,14 @@ class ShareAdapter(FakeAdapter):
         super().write(command)
         if command.startswith('set '):
             self.generation += 1
+            self.crc = 0
+            self.set_at = self.clock.now
 
     def counters(self):
         if self.index not in self.good:
             self.crc += 1
+        elif self.clock.now < self.set_at + 1:
+            self.crc += self.link_noise
         return {'rx_bytes': int(self.clock.now * self.rate), 'tx_bytes': 0, 'rx_packets': 0,
                 'crc:rx_crc': self.crc, 'generation': self.generation}
 
@@ -1903,6 +1909,12 @@ class ShareJobTests(unittest.TestCase):
         self.heartbeat = 0
         self.adapter.write('set 7')
         self.adapter.commands.clear()
+        self.job().run()
+        self.assertEqual(self.store.load()['index'], 21)
+        self.assertTrue(self.updates[-1]['changed'])
+
+    def test_link_training_crc_noise_does_not_reject_good_timings(self):
+        self.adapter.link_noise = 3
         self.job().run()
         self.assertEqual(self.store.load()['index'], 21)
         self.assertTrue(self.updates[-1]['changed'])

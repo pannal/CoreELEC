@@ -44,6 +44,8 @@ SHARE_SCREEN_BYTES = 64 * 1024 ** 2
 SHARE_SCREEN_SECONDS = 15
 SHARE_VERIFY_SECONDS = 30
 SHARE_CLIENT_TIMEOUT = 5
+# The PHY reports a few CRC errors while the link trains, even at good timings.
+SHARE_LINK_SETTLE_SECONDS = 1.5
 SHARE_COARSE = tuple(range(2, 32, 4))
 
 
@@ -916,20 +918,23 @@ class ShareJob(Job):
             result.append(original)
         return result
 
+    def settle(self):
+        """Skip link-training CRC noise before taking the baseline."""
+        deadline = time.monotonic() + SHARE_LINK_SETTLE_SECONDS
+        while time.monotonic() < deadline:
+            if self.cancel.wait(0.2):
+                raise Cancelled('Calibration cancelled')
+            self.check()
+
     def screen(self, index):
         """Apply one candidate; clean means share traffic arrived without CRC errors."""
         self.adapter.write('set ' + str(index))
         try:
-            baseline = self.adapter.counters()
-
-            def poll():
-                self.check()
-                self.reject_corruption(baseline)
-
-            self.wait_ready(poll=poll)
-        except (CRCError, CandidateError) as error:
+            self.wait_ready(poll=self.check)
+        except CandidateError as error:
             self.update({'candidate': index, 'candidate_error': str(error)})
             return False
+        self.settle()
         before = self.adapter.counters()
         client = self.client_bytes
         started = time.monotonic()
@@ -959,6 +964,7 @@ class ShareJob(Job):
     def verify(self, index):
         self.adapter.write('set ' + str(index))
         self.wait_ready(poll=self.check)
+        self.settle()
         source = self.adapter.address()
         before = self.adapter.counters()
         client = self.client_bytes
