@@ -31,7 +31,9 @@ RUN apt-get update && apt-get install -y \
 RUN update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-10 100 \
     --slave /usr/bin/cpp cpp /usr/bin/cpp-10 \
     --slave /usr/bin/g++ g++ /usr/bin/g++-10 \
-    --slave /usr/bin/gcov gcov /usr/bin/gcov-10
+    --slave /usr/bin/gcov gcov /usr/bin/gcov-10 \
+    --slave /usr/bin/cc cc /usr/bin/gcc \
+    --slave /usr/bin/c++ c++ /usr/bin/g++
 RUN update-alternatives --config gcc
 
 USER docker
