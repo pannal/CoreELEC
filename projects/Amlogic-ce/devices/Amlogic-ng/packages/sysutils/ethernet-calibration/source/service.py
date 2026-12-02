@@ -2,6 +2,7 @@
 """Local root-only calibration worker and pre-ConnMan profile application."""
 
 import argparse
+import ipaddress
 import json
 import logging
 import os
@@ -13,7 +14,7 @@ import threading
 import time
 
 from calibration import (CalibrationError, Cancelled, CRCError, DiagnosticJob, Health, HTTPS_BACKEND, Inconclusive, Job, ProfileStore, PublicRepairJob,
-                         adapters, endpoint, validate_profile)
+                         SHARE_BACKEND, SHARE_KIND, ShareJob, adapters, endpoint, validate_profile)
 from public_servers import catalogue_metadata, catalogue_page
 
 SOCKET_PATH = Path('/run/ethernet-calibration/control')
@@ -87,20 +88,26 @@ class Service:
                      result.get('candidate'), result['candidate_inconclusive'])
 
     def run_job(self, job):
+        def failure(phase, error):
+            result = {'phase': phase, 'error': str(error)}
+            if getattr(error, 'reason', None):
+                result['reason'] = error.reason
+            self.update(result)
+
         try:
             job.run()
         except Cancelled as error:
             log.info('%s', error)
-            self.update({'phase': 'cancelled', 'error': str(error)})
+            failure('cancelled', error)
         except CRCError as error:
             log.error('Ethernet packet checks failed: %s', error)
-            self.update({'phase': 'corruption', 'error': str(error)})
+            failure('corruption', error)
         except Inconclusive as error:
             log.warning('Ethernet test was inconclusive: %s', error)
-            self.update({'phase': 'inconclusive', 'error': str(error)})
+            failure('inconclusive', error)
         except (CalibrationError, OSError, ValueError, KeyError) as error:
             log.error('Ethernet calibration failed: %s', error)
-            self.update({'phase': 'failed', 'error': str(error)})
+            failure('failed', error)
         finally:
             if self.result.get('phase') == 'complete' and job.last_measurement is not None:
                 self.health.verified(job.adapter, job.last_measurement)
@@ -200,6 +207,10 @@ class Service:
                         'index': index, 'verified_at': profile.get('verified_at'),
                         'kind': 'public_error_checked', 'gigabit_verified': False, 'state': 'saved',
                         'traffic_backend': profile.get('traffic_backend', 'iperf3')}
+                elif profile.get('kind') == SHARE_KIND:
+                    result['last_verification'] = {
+                        'index': index, 'verified_at': profile['verified_at'], 'kind': SHARE_KIND,
+                        'receive_bps': profile['verification']['rounds'][-1]['bps'], 'state': 'saved'}
                 elif profile.get('kind') == 'manual_unverified':
                     result.pop('last_verification', None)
                     result['manual_timing'] = {
@@ -250,6 +261,12 @@ class Service:
             if self.job is not None:
                 self.job.cancel.set()
             return {'version': 1, 'cancel_requested': self.job is not None}
+        if action == 'traffic':
+            job = self.job
+            if not isinstance(job, ShareJob) or self.thread is None or not self.thread.is_alive():
+                raise CalibrationError('No share calibration is running')
+            job.traffic(request.get('bytes'))
+            return {'version': 1, 'accepted': True}
         if self.thread is not None and self.thread.is_alive():
             raise CalibrationError('An Ethernet calibration is already running')
         found = adapters()
@@ -263,7 +280,21 @@ class Service:
                 raise CalibrationError('Invalid public endpoint consent')
             preset = request.get('preset')
             backend = request.get('backend', 'iperf3')
-            if backend == HTTPS_BACKEND:
+            if backend == SHARE_BACKEND:
+                if public or consent or any(request.get(key) is not None for key in
+                                            ('port', 'preset', 'url')):
+                    raise CalibrationError('Share calibration takes only an optional share address')
+                share_address = request.get('address')
+                if share_address is not None:
+                    try:
+                        if type(share_address) is not str:
+                            raise TypeError('Share address must be text')
+                        parsed = ipaddress.IPv4Address(share_address)
+                    except (ipaddress.AddressValueError, TypeError) as error:
+                        raise CalibrationError('Invalid share address') from error
+                    if parsed.is_unspecified or parsed.is_loopback or parsed.is_multicast:
+                        raise CalibrationError('Invalid share address')
+            elif backend == HTTPS_BACKEND:
                 if not public or not consent or any(request.get(key) is not None for key in
                                                     ('address', 'port', 'preset', 'url')):
                     raise CalibrationError('Experimental HTTPS needs explicit public-source consent and no custom URL')
@@ -278,11 +309,14 @@ class Service:
                     raise CalibrationError('Choose either a public preset or a custom address')
             else:
                 address, port = endpoint(request.get('address'), request.get('port'), public, consent)
-            job_type = PublicRepairJob if public else Job
-            options = {'preset': preset}
-            if backend != 'iperf3':
-                options['backend'] = backend
-            self.job = job_type(adapter, self.store, address, port, public, self.update, **options)
+            if backend == SHARE_BACKEND:
+                self.job = ShareJob(adapter, self.store, request.get('address'), self.update)
+            else:
+                job_type = PublicRepairJob if public else Job
+                options = {'preset': preset}
+                if backend != 'iperf3':
+                    options['backend'] = backend
+                self.job = job_type(adapter, self.store, address, port, public, self.update, **options)
             self.health.reset()
             self.current_adapter = adapter
             self.operation_started = time.monotonic()
@@ -353,7 +387,7 @@ class Service:
                 log.warning('Clearing invalid calibration profile at user request: %s', error)
                 previous = None
             preserve_lan = False
-            if previous is not None and previous.get('kind') in ('public_error_checked', 'manual_unverified'):
+            if previous is not None and previous.get('kind') in ('public_error_checked', 'manual_unverified', SHARE_KIND):
                 try:
                     older = self.store.load('previous')
                     if older is not None and older.get('schema') == 1:

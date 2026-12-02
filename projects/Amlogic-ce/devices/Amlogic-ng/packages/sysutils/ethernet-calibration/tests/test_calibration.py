@@ -356,7 +356,19 @@ class TransactionTests(unittest.TestCase):
         self.addCleanup(mock.patch.stopall)
         mock.patch.object(cal, 'adapters', return_value=[self.adapter]).start()
         mock.patch.object(cal, 'run_command', return_value='192.168.50.10 dev eth0').start()
+        mock.patch.object(cal.Job, 'reachable').start()
         return job
+
+    def test_unreachable_lan_server_fails_before_any_timing_change(self):
+        job = cal.Job(self.adapter, self.store, '192.168.50.10', 5201, False, mock.Mock())
+        with mock.patch.object(cal, 'adapters', return_value=[self.adapter]), \
+                mock.patch.object(cal, 'run_command', return_value='192.168.50.10 dev eth0'), \
+                mock.patch.object(cal.socket, 'socket') as factory:
+            factory.return_value.__enter__.return_value.connect.side_effect = ConnectionRefusedError()
+            with self.assertRaises(cal.Inconclusive) as raised:
+                job.run()
+        self.assertEqual(raised.exception.reason, 'unreachable')
+        self.assertEqual(self.adapter.commands, [])
 
     def test_no_window_rolls_back_without_saving(self):
         job = self.job()
@@ -1788,6 +1800,181 @@ class HealthTests(unittest.TestCase):
             health.sample(adapter, 0)
             health.sample(adapter, 60)
         self.assertEqual(health.state['state'], 'unknown')
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+class ShareAdapter(FakeAdapter):
+    """Receive counters follow the fake clock; bad timings add CRC errors on every read."""
+
+    def __init__(self, clock, good=range(20, 24), rate=117_000_000):
+        super().__init__()
+        self.clock, self.good, self.rate = clock, set(good), rate
+        self.crc = 0
+        self.generation = 0
+
+    def capabilities(self):
+        return dict(super().capabilities(), generation=self.generation)
+
+    def write(self, command):
+        super().write(command)
+        if command.startswith('set '):
+            self.generation += 1
+
+    def counters(self):
+        if self.index not in self.good:
+            self.crc += 1
+        return {'rx_bytes': int(self.clock.now * self.rate), 'tx_bytes': 0, 'rx_packets': 0,
+                'crc:rx_crc': self.crc, 'generation': self.generation}
+
+
+class ShareJobTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.store = cal.ProfileStore(self.temporary.name)
+        self.clock = Clock()
+        self.adapter = ShareAdapter(self.clock)
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(cal.time, 'monotonic', self.clock).start()
+        mock.patch.object(cal, 'adapters', return_value=[self.adapter]).start()
+        self.route = mock.patch.object(cal, 'run_command', return_value='192.168.50.10 dev eth0').start()
+        self.updates = []
+        self.reading_until = float('inf')
+
+    def job(self, address=None):
+        job = cal.ShareJob(self.adapter, self.store, address, self.updates.append)
+        job.cancel = mock.Mock()
+        job.cancel.is_set.return_value = False
+
+        def wait(seconds):
+            self.clock.now += seconds
+            if self.clock.now < self.reading_until:
+                # The add-on reports every poll; bytes only grow when the link carries them.
+                grown = int(seconds * self.adapter.rate) if self.adapter.index in self.adapter.good else 0
+                job.traffic(job.client_bytes + max(grown, 1))
+            return False
+
+        job.cancel.wait.side_effect = wait
+        return job
+
+    def test_share_search_saves_receive_verified_profile(self):
+        self.job().run()
+        saved = self.store.load()
+        self.assertEqual((saved['schema'], saved['kind'], saved['index'], saved['window']),
+                         (5, cal.SHARE_KIND, 21, [20, 23]))
+        self.assertEqual(cal.validate_profile(saved, self.adapter.identity), 21)
+        self.assertEqual(self.adapter.index, 21)
+        self.assertFalse(self.adapter.lease)
+        self.assertEqual(self.updates[-1]['phase'], 'complete')
+        self.assertTrue(self.updates[-1]['changed'])
+        self.assertGreater(self.updates[-1]['receive_bps'], cal.MIN_SHARE_BPS)
+
+    def test_saved_timing_is_tried_first_and_narrow_window_is_reverified(self):
+        self.adapter.good = {29, 30}
+        self.store.replace('active', profile(30))
+        self.adapter.write('set 7')
+        self.adapter.commands.clear()
+        self.job().run()
+        sets = [command for command in self.adapter.commands if command.startswith('set ')]
+        self.assertEqual(sets[0], 'set 30')
+        saved = self.store.load()
+        self.assertEqual((saved['index'], saved['window']), (30, [29, 30]))
+        self.assertEqual(len(saved['verification']['rounds']), 2)
+        self.assertFalse(self.updates[-1]['changed'])
+
+    def test_no_clean_timing_restores_original_without_saving(self):
+        self.adapter.good = set()
+        with self.assertRaises(cal.CRCError) as raised:
+            self.job().run()
+        self.assertEqual(raised.exception.reason, 'no_timing')
+        self.assertEqual(self.adapter.index, 30)
+        self.assertEqual(self.adapter.commands[-1], 'restore')
+        self.assertIsNone(self.store.load())
+
+    def test_reader_stopping_restores_and_reports_no_traffic(self):
+        self.reading_until = self.clock.now + 8
+        with self.assertRaises(cal.Inconclusive) as raised:
+            self.job().run()
+        self.assertEqual(raised.exception.reason, 'no_traffic')
+        self.assertEqual(self.adapter.index, 30)
+        self.assertFalse(self.adapter.lease)
+        self.assertIsNone(self.store.load())
+
+    def test_share_on_another_interface_changes_nothing(self):
+        self.route.return_value = '192.168.50.10 dev eth1'
+        with self.assertRaises(cal.CalibrationError) as raised:
+            self.job('192.168.50.10').run()
+        self.assertEqual(raised.exception.reason, 'not_onboard')
+        self.assertEqual(self.adapter.commands, [])
+
+    def test_slow_share_is_inconclusive_not_saved(self):
+        self.adapter.rate = 10_000_000
+        with self.assertRaises(cal.Inconclusive) as raised:
+            self.job().run()
+        self.assertEqual(raised.exception.reason, 'too_slow')
+        self.assertEqual(self.adapter.index, 30)
+        self.assertIsNone(self.store.load())
+
+    def test_share_profile_validator_rejects_weak_evidence(self):
+        self.job().run()
+        saved = self.store.load()
+        for change in (lambda item: item['verification']['rounds'][0].update(crc_delta=1),
+                       lambda item: item['verification']['rounds'][0].update(seconds=5),
+                       lambda item: item['verification']['rounds'][0].update(client_bytes=1),
+                       lambda item: item.update(window=[20, 21]),
+                       lambda item: item.update(window=[14, 21])):
+            broken = json.loads(json.dumps(saved))
+            change(broken)
+            with self.subTest(broken=broken), self.assertRaises(cal.CalibrationError):
+                cal.validate_profile(broken, self.adapter.identity)
+
+    def test_repeated_share_fix_keeps_verified_lan_history(self):
+        self.job().run()
+        lan = profile(29)
+        self.store.replace('previous', lan)
+        self.job().run()
+        self.assertEqual(self.store.load()['kind'], cal.SHARE_KIND)
+        self.assertEqual(self.store.load('previous'), lan)
+
+    def test_service_routes_traffic_and_share_start(self):
+        worker = service.Service(self.store)
+        with mock.patch.object(service, 'adapters', return_value=[self.adapter]):
+            with self.assertRaises(cal.CalibrationError):
+                worker.request({'version': 1, 'action': 'traffic', 'bytes': 1})
+            for extra in ({'port': 445}, {'public': True}, {'address': '127.0.0.1'},
+                          {'address': 'nas; reboot'}, {'address': 7}):
+                with self.subTest(extra=extra), self.assertRaises(cal.CalibrationError):
+                    worker.request(dict({'version': 1, 'action': 'start', 'backend': 'share'}, **extra))
+            with mock.patch.object(service.threading, 'Thread') as thread:
+                thread.return_value.is_alive.return_value = True
+                worker.request({'version': 1, 'action': 'start', 'backend': 'share',
+                                'address': '192.168.50.10'})
+                self.assertIsInstance(worker.job, cal.ShareJob)
+                self.assertEqual(worker.request({'version': 1, 'action': 'traffic', 'bytes': 5})['accepted'], True)
+                self.assertEqual(worker.job.client_bytes, 5)
+                with self.assertRaises(cal.CalibrationError):
+                    worker.request({'version': 1, 'action': 'traffic', 'bytes': 4})
+
+    def test_service_reports_reason_and_saved_share_status(self):
+        worker = service.Service(self.store)
+        failing = mock.Mock()
+        failing.run.side_effect = cal.Inconclusive('slow', reason='too_slow')
+        worker.run_job(failing)
+        self.assertEqual((worker.result['phase'], worker.result['reason']), ('inconclusive', 'too_slow'))
+        self.job().run()
+        with mock.patch.object(service, 'adapters', return_value=[self.adapter]), \
+                mock.patch.object(worker, 'sample_health'):
+            status = worker.status()
+        self.assertEqual(status['last_verification']['kind'], cal.SHARE_KIND)
+        self.assertEqual(status['profile']['kind'], cal.SHARE_KIND)
+        self.assertEqual(status['profile']['state'], 'applied')
 
 
 if __name__ == '__main__':
