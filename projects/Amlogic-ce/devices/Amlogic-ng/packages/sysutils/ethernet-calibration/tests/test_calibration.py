@@ -1847,6 +1847,7 @@ class ShareJobTests(unittest.TestCase):
         self.route = mock.patch.object(cal, 'run_command', return_value='192.168.50.10 dev eth0').start()
         self.updates = []
         self.reading_until = float('inf')
+        self.heartbeat = 1
 
     def job(self, address=None):
         job = cal.ShareJob(self.adapter, self.store, address, self.updates.append)
@@ -1858,7 +1859,7 @@ class ShareJobTests(unittest.TestCase):
             if self.clock.now < self.reading_until:
                 # The add-on reports every poll; bytes only grow when the link carries them.
                 grown = int(seconds * self.adapter.rate) if self.adapter.index in self.adapter.good else 0
-                job.traffic(job.client_bytes + max(grown, 1))
+                job.traffic(job.client_bytes + max(grown, self.heartbeat))
             return False
 
         job.cancel.wait.side_effect = wait
@@ -1897,6 +1898,14 @@ class ShareJobTests(unittest.TestCase):
         self.assertEqual(self.adapter.index, 30)
         self.assertEqual(self.adapter.commands[-1], 'restore')
         self.assertIsNone(self.store.load())
+
+    def test_broken_current_timing_with_no_bytes_yet_still_searches(self):
+        self.heartbeat = 0
+        self.adapter.write('set 7')
+        self.adapter.commands.clear()
+        self.job().run()
+        self.assertEqual(self.store.load()['index'], 21)
+        self.assertTrue(self.updates[-1]['changed'])
 
     def test_reader_stopping_restores_and_reports_no_traffic(self):
         self.reading_until = self.clock.now + 8
