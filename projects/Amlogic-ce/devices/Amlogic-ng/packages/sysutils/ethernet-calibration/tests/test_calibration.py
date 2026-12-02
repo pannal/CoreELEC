@@ -1854,6 +1854,7 @@ class ShareJobTests(unittest.TestCase):
         self.updates = []
         self.reading_until = float('inf')
         self.heartbeat = 1
+        self.stalled_until_verify = False
 
     def job(self, address=None):
         job = cal.ShareJob(self.adapter, self.store, address, self.updates.append)
@@ -1865,6 +1866,9 @@ class ShareJobTests(unittest.TestCase):
             if self.clock.now < self.reading_until:
                 # The add-on reports every poll; bytes only grow when the link carries them.
                 grown = int(seconds * self.adapter.rate) if self.adapter.index in self.adapter.good else 0
+                if self.stalled_until_verify and not any(
+                        update.get('phase') == 'share_verifying' for update in self.updates):
+                    grown = 0
                 job.traffic(job.client_bytes + max(grown, self.heartbeat))
             return False
 
@@ -1917,6 +1921,17 @@ class ShareJobTests(unittest.TestCase):
         self.adapter.link_noise = 3
         self.job().run()
         self.assertEqual(self.store.load()['index'], 21)
+        self.assertTrue(self.updates[-1]['changed'])
+
+    def test_echoes_screen_timings_while_backed_off_share_reads_are_stalled(self):
+        self.stalled_until_verify = True
+        self.adapter.write('set 7')
+        self.adapter.commands.clear()
+        echo = mock.patch.object(cal, 'icmp_burst', side_effect=lambda *_: 100).start()
+        self.job('192.168.50.10').run()
+        saved = self.store.load()
+        self.assertEqual((saved['index'], saved['window']), (21, [20, 23]))
+        self.assertTrue(echo.called)
         self.assertTrue(self.updates[-1]['changed'])
 
     def test_reader_stopping_restores_and_reports_no_traffic(self):
