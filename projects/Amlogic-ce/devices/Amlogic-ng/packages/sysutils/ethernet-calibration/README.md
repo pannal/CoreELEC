@@ -15,9 +15,38 @@ the native service transactionally saves schema 3 and applies the selected timin
 at startup, labeled **manually set - not verified**. It does not run a traffic
 test or fabricate packet/speed evidence. Driver rejection or persistence failure
 rolls back both raw profile slots and runtime timing; existing verified LAN
-history is retained. Restore understands previous schema 1, 2, 3 or 4 profiles.
+history is retained. Restore understands previous schema 1-5 profiles.
 There is no universal recommended value or silent preset of index 30.
 
+## Fix Ethernet (network share)
+
+**Fix Ethernet** is the one-tap path for normal users. The settings add-on
+reads a large video from the user's own SMB/NFS share through Kodi's VFS
+(read-only, with Kodi's saved credentials) and reports the running byte count
+to the service with the `traffic` action. The service never sees the path or
+credentials; it owns timing changes, the rollback lease and the onboard stmmac
+counters, and starts with `{"action": "start", "backend": "share", "address":
+"<share IPv4 or null>"}`. When an address is given, `ip route get` must use the
+onboard adapter, otherwise nothing changes (`reason: not_onboard`).
+
+The search tries the saved, previous and current timings first, then every
+fourth index (2, 6, ... 30), and expands outward from the widest clean run in
+one half (0-15 or 16-31). A candidate is rejected on any CRC increase and passes
+after at least 64 MiB onboard receive in 2-15 s. The middle of the window is then
+verified for 30 s with zero CRC errors, at least 200 Mbit/s onboard receive and
+at least 90% of the add-on's reported bytes on the onboard counters. Windows
+narrower than three indices are verified twice with a reopen in between and
+prefer the saved timing. The result is saved as schema 5,
+`kind: share_receive_checked` (receive direction only). Errors carry a `reason`:
+`no_traffic` (the add-on stopped reporting or no bytes arrived), `too_slow`,
+`not_onboard` or `no_timing`; all of them restore the previous timing and keep
+the saved profiles. The share is never written to.
+
+LAN iPerf3 calibration now opens a 3-second TCP connection to the server on the
+onboard adapter before `begin`, so a stopped server fails immediately with
+`reason: unreachable` and no timing change.
+
+## LAN and public calibration
 Use a known-good cable and gigabit switch, and preferably a wired LAN machine
 running `iperf3 -s` (TCP port 5201 by default). Enter that machine's IPv4 address
 and port in the dialog. LAN calibration verifies gigabit upload and download.

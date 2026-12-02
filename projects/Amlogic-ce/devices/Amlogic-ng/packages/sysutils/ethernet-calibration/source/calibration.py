@@ -37,10 +37,23 @@ PUBLIC_REPAIR_MAX_BYTES = 256 * 1024 ** 2
 PUBLIC_REPAIR_MAX_SECONDS = 1200
 HTTPS_BACKEND = 'cloudflare_https_experimental'
 HTTPS_ENDPOINT = 'https://speed.cloudflare.com/__down'
+SHARE_BACKEND = 'share'
+SHARE_KIND = 'share_receive_checked'
+MIN_SHARE_BPS = 200_000_000
+SHARE_SCREEN_BYTES = 64 * 1024 ** 2
+SHARE_SCREEN_SECONDS = 15
+SHARE_VERIFY_SECONDS = 30
+SHARE_CLIENT_TIMEOUT = 5
+SHARE_COARSE = tuple(range(2, 32, 4))
 
 
 class CalibrationError(Exception):
-    pass
+    reason = None
+
+    def __init__(self, message='', reason=None):
+        super().__init__(message)
+        if reason is not None:
+            self.reason = reason
 
 
 class Cancelled(CalibrationError):
@@ -202,13 +215,16 @@ def read_json(path):
 
 def validate_profile(profile, identity):
     if (not isinstance(profile, dict) or type(profile.get('schema')) is not int or
-            profile.get('schema') not in (1, 2, 3, 4)):
+            profile.get('schema') not in (1, 2, 3, 4, 5)):
         raise CalibrationError('Unsupported calibration profile schema')
     if profile.get('identity') != identity:
         raise CalibrationError('Saved profile no longer matches the adapter/backend; recalibrate')
     index = profile.get('index')
     if type(index) is not int or not 0 <= index <= 31:
         raise CalibrationError('Invalid saved timing index')
+    if profile['schema'] == 5:
+        validate_share_profile(profile)
+        return index
     if profile['schema'] == 3:
         stamp = profile.get('manually_set_at')
         if (profile.get('kind') != 'manual_unverified' or
@@ -256,6 +272,47 @@ def validate_profile(profile, identity):
             except (KeyError, TypeError, ValueError) as error:
                 raise CalibrationError('Saved profile failed verification criteria') from error
     return index
+
+
+def validate_share_profile(profile):
+    """Receive-only evidence from reading the user's own network share."""
+    try:
+        if profile.get('kind') != SHARE_KIND:
+            raise ValueError('Unsupported share profile type')
+        index, window = profile['index'], profile['window']
+        if (not isinstance(window, list) or len(window) != 2 or
+                any(type(value) is not int for value in window) or
+                not 0 <= window[0] <= index <= window[1] <= 31 or
+                window[0] // 16 != window[1] // 16):
+            raise ValueError('Invalid share timing window')
+        stamp = profile.get('verified_at')
+        if type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp <= 0:
+            raise ValueError('Invalid share verification timestamp')
+        rounds = profile['verification']['rounds']
+        narrow = window[1] - window[0] < 2
+        if not isinstance(rounds, list) or len(rounds) != (2 if narrow else 1):
+            raise ValueError('Share profile lacks required repeated verification')
+        generations = []
+        for evidence in rounds:
+            values = [evidence[key] for key in ('bps', 'seconds', 'rx_bytes', 'client_bytes', 'crc_delta')]
+            if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
+                raise ValueError('Invalid share evidence')
+            if any(type(evidence[key]) is not int for key in
+                   ('rx_bytes', 'client_bytes', 'crc_delta', 'index', 'generation')):
+                raise ValueError('Invalid share counter provenance')
+            if (not SHARE_VERIFY_SECONDS * .9 <= evidence['seconds'] <= SHARE_VERIFY_SECONDS * 1.2 or
+                    evidence['crc_delta'] != 0 or evidence['index'] != index or
+                    evidence['generation'] < 0 or evidence['bps'] < MIN_SHARE_BPS or
+                    abs(evidence['bps'] - evidence['rx_bytes'] * 8 / evidence['seconds']) > 1 or
+                    evidence['client_bytes'] < MIN_SHARE_BPS * evidence['seconds'] / 8 * .9 or
+                    evidence['rx_bytes'] < evidence['client_bytes'] * .9 or
+                    not isinstance(evidence.get('interface'), str)):
+                raise ValueError('Share verification criteria were not met')
+            generations.append(evidence['generation'])
+        if narrow and generations[1] <= generations[0]:
+            raise ValueError('Share verification did not reopen Ethernet')
+    except (KeyError, TypeError, ValueError) as error:
+        raise CalibrationError('Saved share profile failed verification criteria') from error
 
 
 def validate_public_profile(profile):
@@ -408,7 +465,7 @@ class ProfileStore:
                 if existing is not None:
                     validate_profile(existing, identity)
         preserve_lan = (previous is not None and
-                        previous.get('kind') in ('public_error_checked', 'manual_unverified') and
+                        previous.get('kind') in ('public_error_checked', 'manual_unverified', SHARE_KIND) and
                         older is not None and older.get('schema') == 1)
         if preserve_lan:
             validate_profile(older, identity)
@@ -654,6 +711,20 @@ class Job:
                                  'ended': time.monotonic(), 'evidence': evidence}
         return evidence
 
+    def reachable(self, source):
+        """Fail in seconds, before any timing change, when the server is not listening."""
+        self.update({'phase': 'checking_server'})
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
+                                 self.adapter.name.encode() + b'\0')
+                probe.settimeout(3)
+                probe.bind((source, 0))
+                probe.connect((self.address, self.port))
+        except OSError as error:
+            raise Inconclusive('Cannot reach the iPerf3 server; nothing was changed',
+                               reason='unreachable') from error
+
     def reject_corruption(self, before):
         delta = counter_delta(before, self.adapter.counters())
         if any(value for key, value in delta.items() if key.startswith('crc:')):
@@ -674,6 +745,7 @@ class Job:
                                  'oif', self.adapter.name])
             if not onboard_route(route, self.adapter.name):
                 raise CalibrationError('Server route does not leave the onboard adapter')
+            self.reachable(source)
             capabilities = self.adapter.capabilities()
             original = capabilities['index']
             if original < 0:
@@ -755,6 +827,289 @@ class Job:
             self.update({'phase': 'complete', 'index': chosen, 'window': window})
         finally:
             self.scan_probe = False
+            self.lease_stop.set()
+            if lease is not None:
+                lease.join()
+                if not accepted and self.adapter.capabilities()['lease']:
+                    self.adapter.write('restore')
+
+
+class ShareJob(Job):
+    """Calibrate from receive traffic the settings add-on generates by reading a share file.
+
+    The add-on owns the file (Kodi's VFS and stored credentials); this job owns timing,
+    counters and the rollback lease, and only trusts the onboard stmmac counters.
+    """
+
+    def __init__(self, adapter, store, address, update):
+        if address is not None:
+            try:
+                parsed = ipaddress.IPv4Address(address)
+            except (ipaddress.AddressValueError, TypeError) as error:
+                raise CalibrationError('Invalid share server address') from error
+            if parsed.is_loopback or parsed.is_multicast or parsed.is_unspecified:
+                raise CalibrationError('This address is not a network share server')
+            address = str(parsed)
+        self.adapter = adapter
+        self.store = store
+        self.backend = SHARE_BACKEND
+        self.preset = None
+        self.address, self.port = address, None
+        self.public = False
+        self.notify = update
+        self.progress = {'phase': 'starting'}
+        self.operation_started = time.monotonic()
+        self.update = self.report
+        self.cancel = threading.Event()
+        self.lease_stop = threading.Event()
+        self.lease_error = None
+        self.traffic_seconds = 0
+        self.traffic_bytes = 0
+        self.deadline = time.monotonic() + MAX_JOB_SECONDS
+        self.scan_probe = False
+        self.last_measurement = None
+        self.client_bytes = 0
+        self.client_seen = None
+        self.starved = 0
+
+    def traffic(self, total):
+        if type(total) is not int or total < self.client_bytes:
+            raise CalibrationError('Invalid share traffic report')
+        self.client_bytes = total
+        self.client_seen = time.monotonic()
+
+    def check(self):
+        if self.cancel.is_set():
+            raise Cancelled('Calibration cancelled')
+        if self.lease_error is not None:
+            raise CalibrationError('Driver rollback lease failed')
+        if time.monotonic() >= self.deadline:
+            raise CalibrationError('Calibration time limit reached; previous setting kept')
+        if self.client_seen is None or time.monotonic() - self.client_seen > SHARE_CLIENT_TIMEOUT:
+            raise Inconclusive('Kodi stopped reading the share; nothing was changed',
+                               reason='no_traffic')
+
+    def wait_for_client(self):
+        deadline = time.monotonic() + 10
+        while self.client_seen is None or self.client_bytes <= 0:
+            if self.cancel.wait(0.2):
+                raise Cancelled('Calibration cancelled')
+            if time.monotonic() >= deadline:
+                raise Inconclusive('Kodi could not read the share; nothing was changed',
+                                   reason='no_traffic')
+
+    def hints(self, original):
+        result = []
+        for name in ('active', 'previous'):
+            try:
+                saved = self.store.load(name)
+                if saved is not None:
+                    index = validate_profile(saved, self.adapter.identity)
+                    if index not in result:
+                        result.append(index)
+            except CalibrationError as error:
+                logging.getLogger('ethernet-calibration').warning(
+                    'Saved %s calibration cannot provide a timing hint: %s', name, error)
+        if original not in result:
+            result.append(original)
+        return result
+
+    def screen(self, index):
+        """Apply one candidate; clean means share traffic arrived without CRC errors."""
+        self.adapter.write('set ' + str(index))
+        try:
+            baseline = self.adapter.counters()
+
+            def poll():
+                self.check()
+                self.reject_corruption(baseline)
+
+            self.wait_ready(poll=poll)
+        except (CRCError, CandidateError) as error:
+            self.update({'candidate': index, 'candidate_error': str(error)})
+            return False
+        before = self.adapter.counters()
+        client = self.client_bytes
+        started = time.monotonic()
+        while True:
+            if self.cancel.wait(0.2):
+                raise Cancelled('Calibration cancelled')
+            self.check()
+            delta = counter_delta(before, self.adapter.counters())
+            if any(value for key, value in delta.items() if key.startswith('crc:')):
+                self.update({'candidate': index, 'activity': None,
+                             'candidate_error': 'CRC errors detected; skipping this setting'})
+                return False
+            elapsed = time.monotonic() - started
+            received = self.client_bytes - client
+            self.update({'activity': 'traffic', 'traffic_seconds': elapsed,
+                         'traffic_target_seconds': SHARE_SCREEN_SECONDS})
+            if delta['rx_bytes'] >= SHARE_SCREEN_BYTES and received >= SHARE_SCREEN_BYTES // 2 and elapsed >= 2:
+                self.update({'activity': None})
+                return True
+            if elapsed >= SHARE_SCREEN_SECONDS:
+                if received == 0:
+                    self.starved += 1
+                self.update({'candidate': index, 'activity': None,
+                             'candidate_error': 'Too little share traffic at this setting'})
+                return False
+
+    def verify(self, index):
+        self.adapter.write('set ' + str(index))
+        self.wait_ready(poll=self.check)
+        source = self.adapter.address()
+        before = self.adapter.counters()
+        client = self.client_bytes
+        started = time.monotonic()
+        while time.monotonic() - started < SHARE_VERIFY_SECONDS:
+            if self.cancel.wait(0.2):
+                raise Cancelled('Calibration cancelled')
+            self.check()
+            self.reject_corruption(before)
+            self.update({'activity': 'traffic', 'traffic_seconds': time.monotonic() - started,
+                         'traffic_target_seconds': SHARE_VERIFY_SECONDS})
+        after = self.adapter.counters()
+        seconds = time.monotonic() - started
+        self.update({'activity': None})
+        delta = counter_delta(before, after)
+        if any(value for key, value in delta.items() if key.startswith('crc:')):
+            raise CRCError('CRC errors during share verification')
+        if not self.adapter.link_ready() or self.adapter.address() != source:
+            raise CalibrationError('Selected onboard link/address changed')
+        received = self.client_bytes - client
+        bps = delta['rx_bytes'] * 8 / seconds
+        if received < MIN_SHARE_BPS * seconds / 8 * .9 or bps < MIN_SHARE_BPS:
+            raise Inconclusive('The share is too slow to test Ethernet; nothing was changed',
+                               reason='too_slow')
+        if delta['rx_bytes'] < received * .9:
+            raise CalibrationError('Share traffic did not use the onboard adapter',
+                                   reason='not_onboard')
+        cap = self.adapter.capabilities()
+        if cap['index'] != index or not cap['lease']:
+            raise CalibrationError('Ethernet timing changed during share verification')
+        self.last_measurement = {'before': before, 'after': after, 'ended': time.monotonic(),
+                                 'evidence': {'seconds': seconds}}
+        return {'bps': bps, 'seconds': seconds, 'rx_bytes': delta['rx_bytes'],
+                'client_bytes': received, 'crc_delta': 0, 'index': index,
+                'generation': cap['generation'], 'interface': self.adapter.name}
+
+    @staticmethod
+    def segment(tested, original):
+        """Widest run of clean samples in one half, with no rejected sample inside it."""
+        best, best_key = None, None
+        for base in (0, 16):
+            run = []
+            for index in sorted(item for item in tested if base <= item < base + 16) + [None]:
+                if index is not None and tested[index]:
+                    run.append(index)
+                    continue
+                if run:
+                    key = (len(run), run[-1] - run[0], run[0] <= original <= run[-1])
+                    if best_key is None or key > best_key:
+                        best, best_key = list(run), key
+                run = []
+        return best
+
+    def run(self):
+        lease = None
+        accepted = False
+        try:
+            self.update({'phase': 'share_checking'})
+            self.wait_ready()
+            active = self.store.load()
+            if self.address is not None:
+                if self.address in [item.address() for item in adapters()]:
+                    raise CalibrationError('The share must be on another machine')
+                route = run_command(['ip', 'route', 'get', self.address])
+                if not onboard_route(route, self.adapter.name):
+                    raise CalibrationError("This share isn't reached through onboard Ethernet; "
+                                           'nothing was changed', reason='not_onboard')
+            self.wait_for_client()
+            capabilities = self.adapter.capabilities()
+            original = capabilities['index']
+            if original < 0:
+                original = capabilities['default_index']
+            hints = self.hints(original)
+            preferred = hints[0]
+            order = hints + [index for index in SHARE_COARSE if index not in hints]
+            self.adapter.write('begin')
+            lease = threading.Thread(target=self.keepalive, daemon=True)
+            lease.start()
+            tested = {}
+
+            def probe(index):
+                number = len(tested) + 1
+                self.update({'phase': 'share_scanning', 'candidate': index,
+                             'candidate_number': number,
+                             'candidate_total': max(len(order) + 4, number),
+                             'activity': 'applying'})
+                tested[index] = self.screen(index)
+                return tested[index]
+
+            for index in order:
+                probe(index)
+            run = self.segment(tested, preferred)
+            if run:
+                base = run[0] // 16 * 16
+                low = run[0] - 1
+                while low >= base and low not in tested and probe(low):
+                    low -= 1
+                high = run[-1] + 1
+                while high < base + 16 and high not in tested and probe(high):
+                    high += 1
+            rounds = []
+            for _ in range(MAX_VERIFICATION_ATTEMPTS):
+                run = self.segment(tested, preferred)
+                if not run:
+                    break
+                window = [run[0], run[-1]]
+                repetitions = 2 if window[1] - window[0] < 2 else 1
+                chosen = (preferred if repetitions == 2 and window[0] <= preferred <= window[1]
+                          else (window[0] + window[1]) // 2)
+                try:
+                    for repetition in range(repetitions):
+                        self.update({'phase': 'share_verifying', 'candidate': chosen,
+                                     'verification_round': repetition + 1,
+                                     'verification_rounds': repetitions})
+                        rounds.append(self.verify(chosen))
+                    break
+                except CandidateError as error:
+                    rounds = []
+                    tested[chosen] = False
+                    self.update({'phase': 'verification_failed', 'candidate': chosen,
+                                 'candidate_error': str(error)})
+            if not rounds:
+                if tested and self.starved == len(tested):
+                    raise Inconclusive('Kodi could not read the share at any setting; '
+                                       'nothing was changed', reason='no_traffic')
+                raise CRCError('No timing worked; check the cable or try another switch port',
+                               reason='no_timing')
+            profile = {'schema': 5, 'kind': SHARE_KIND, 'identity': self.adapter.identity,
+                       'index': chosen, 'window': window, 'verified_at': int(time.time()),
+                       'verification': {'rounds': rounds}}
+            changed = True
+            if active is not None:
+                try:
+                    changed = validate_profile(active, self.adapter.identity) != chosen
+                except CalibrationError:
+                    pass
+            self.update({'phase': 'saving', 'candidate': chosen})
+            self.lease_stop.set()
+            lease.join()
+            if self.lease_error is not None:
+                raise CalibrationError('Driver rollback lease failed')
+
+            def accept():
+                if self.cancel.is_set():
+                    raise Cancelled('Calibration cancelled before saving')
+                self.adapter.write('accept')
+
+            self.store.save(profile, self.adapter.identity, accept)
+            accepted = True
+            self.update({'phase': 'complete', 'kind': SHARE_KIND, 'index': chosen,
+                         'window': window, 'changed': changed, 'receive_bps': rounds[-1]['bps'],
+                         'profile': {'margin': 'reduced' if repetitions == 2 else 'normal'}})
+        finally:
             self.lease_stop.set()
             if lease is not None:
                 lease.join()
