@@ -13,9 +13,8 @@ import struct
 import threading
 import time
 
-from calibration import (CalibrationError, Cancelled, CRCError, DiagnosticJob, Health, HTTPS_BACKEND, Inconclusive, Job, ProfileStore, PublicRepairJob,
+from calibration import (CalibrationError, Cancelled, CRCError, DiagnosticJob, Health, Inconclusive, Job, ProfileStore, PublicRepairJob,
                          SHARE_BACKEND, SHARE_KIND, ShareJob, adapters, endpoint, validate_profile)
-from public_servers import catalogue_metadata, catalogue_page
 
 SOCKET_PATH = Path('/run/ethernet-calibration/control')
 BOOT_STATUS = Path('/run/ethernet-calibration-boot.json')
@@ -158,7 +157,6 @@ class Service:
             result['elapsed_seconds'] = time.monotonic() - self.operation_started
         if busy and result.get('recovery_deadline') is not None:
             result['recovery_remaining_seconds'] = max(0, result['recovery_deadline'] - time.monotonic())
-        result['public_catalogue'] = catalogue_metadata()
         if busy:
             # PHY reopen holds the driver lock; progress/cancel must not wait on it.
             result.update({'version': 1, 'busy': True, 'supported': True,
@@ -252,11 +250,6 @@ class Service:
         action = request.get('action')
         if action == 'status':
             return self.status()
-        if action == 'catalogue':
-            try:
-                return dict(catalogue_page(request.get('region'), request.get('offset', 0)), version=1)
-            except ValueError as error:
-                raise CalibrationError(str(error)) from error
         if action == 'cancel':
             if self.job is not None:
                 self.job.cancel.set()
@@ -278,11 +271,9 @@ class Service:
             consent = request.get('consent', False)
             if type(public) is not bool or type(consent) is not bool:
                 raise CalibrationError('Invalid public endpoint consent')
-            preset = request.get('preset')
             backend = request.get('backend', 'iperf3')
             if backend == SHARE_BACKEND:
-                if public or consent or any(request.get(key) is not None for key in
-                                            ('port', 'preset', 'url')):
+                if public or consent or any(request.get(key) is not None for key in ('port', 'url')):
                     raise CalibrationError('Share calibration takes only an optional share address')
                 share_address = request.get('address')
                 if share_address is not None:
@@ -294,29 +285,15 @@ class Service:
                         raise CalibrationError('Invalid share address') from error
                     if parsed.is_unspecified or parsed.is_loopback or parsed.is_multicast:
                         raise CalibrationError('Invalid share address')
-            elif backend == HTTPS_BACKEND:
-                if not public or not consent or any(request.get(key) is not None for key in
-                                                    ('address', 'port', 'preset', 'url')):
-                    raise CalibrationError('Experimental HTTPS needs explicit public-source consent and no custom URL')
-                address, port = None, None
             elif backend != 'iperf3':
                 raise CalibrationError('Unsupported traffic backend')
-            elif preset is not None:
-                if not public or not consent:
-                    raise CalibrationError('Public presets require explicit diagnostic consent')
-                address, port = None, request.get('port')
-                if request.get('address') is not None:
-                    raise CalibrationError('Choose either a public preset or a custom address')
             else:
                 address, port = endpoint(request.get('address'), request.get('port'), public, consent)
             if backend == SHARE_BACKEND:
                 self.job = ShareJob(adapter, self.store, request.get('address'), self.update)
             else:
                 job_type = PublicRepairJob if public else Job
-                options = {'preset': preset}
-                if backend != 'iperf3':
-                    options['backend'] = backend
-                self.job = job_type(adapter, self.store, address, port, public, self.update, **options)
+                self.job = job_type(adapter, self.store, address, port, public, self.update)
             self.health.reset()
             self.current_adapter = adapter
             self.operation_started = time.monotonic()

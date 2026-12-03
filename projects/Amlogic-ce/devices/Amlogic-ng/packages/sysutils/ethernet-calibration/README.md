@@ -58,53 +58,20 @@ running `iperf3 -s` (TCP port 5201 by default). Enter that machine's IPv4 addres
 and port in the dialog. LAN calibration verifies gigabit upload and download.
 The public-server option can repair corrupt timing without a local server,
 but its saved result is explicitly **packet checks passed; gigabit speed not measured**.
-Its region/host/port picker includes the complete dated
-[iPerf.fr public iPerf3 directory](https://iperf.fr/iperf-servers.php), plus custom
-IPv4 entry. It is an offline snapshot, not a live availability check.
+Enter the public iPerf3 server's IPv4 address and port; there is no built-in
+server list. An internet (global) address requires the public option and explicit
+consent; a LAN address always runs the full LAN calibration.
 Internet congestion can make public verification inconclusive.
-An additional, explicitly selected **Cloudflare HTTPS (experimental)** choice
-uses only `https://speed.cloudflare.com/__down?bytes=N`, not arbitrary download
-URLs. It does not probe providers when the settings page opens, follow redirects,
-retry refused requests, upload results, or silently replace an iPerf source.
-LibreSpeed sponsors are not supported by this snapshot: endpoint compatibility
-and operator permission have not been established.
 
-HTTPS shares the existing public repair search, lease, identity, recovery,
-two-round/reopen and transactional-save policy. Only new hardware CRC triggers
-search or rejects a timing. DNS/TLS/HTTP errors and short/stalled or insufficient
-data are inconclusive; cancellation is a separate outcome. Neither becomes a
-successful calibration. Identity, driver or transactional-restoration failures
-remain failures rather than service errors. TLS requires a correct clock and the system CA store; certificate
-and hostname verification cannot be disabled. The Python3 dependency already
-includes OpenSSL and its system CA bundle; no third-party client is added.
-
-Each full HTTPS leg must receive exactly 25,000,000 payload bytes, over 18-21
-seconds, with zero CRC and the same onboard source/index/generation. Application
-reads are paced near 10 Mbps, **not the server or wire**. Small bursts, TLS/HTTP
-overhead and retransmissions are not an exact wire-volume or wire-rate cap.
-The 256 MiB job reservation and 32 MiB attempt limit are payload limits, and
-failed attempts are not refunded. Socket buffering is requested at 32 KiB and
-refused above 128 KiB actual; TLS/body reads and headers/framing are bounded.
-Traffic jobs are cancellable/deadline-bounded; a stall does not become healthy.
-Linux TCP_INFO must expose its unique received-byte counter. A forced final
-snapshot, at least 90% fresh unique TCP bytes and 18-21 seconds of observed TCP
-progress prevent a buffered download from masquerading as sustained traffic.
-These unique TCP bytes include TLS/framing, not retransmissions or Ethernet wire
-bytes. Missing/reset transport counters stop without saving, not with a fallback.
-
-HTTPS reduced evidence uses schema 4, retaining schema 1 LAN and schema 2 iPerf
-offline validation. It records the selected backend/endpoint, verified TLS
-version/certificate hash, framing/exact requested payload, application rate,
-TCP progression, CRC and onboard source/index/generation. The certificate hash
-is a measurement receipt, not a boot-time certificate pin. Boot application
-validates the saved receipt locally without DNS or traffic. This revision merges
-the source-validated schema 3 manual timing controls into HTTPS10, not just its UI.
-Schemas 1/2/3/4 remain offline-compatible. UI and runtime must be shipped together;
-accepted8a cannot apply schema 3/4 profiles.
+Earlier versions also offered an experimental Cloudflare HTTPS source and could
+save schema 4 `public_error_checked` profiles with
+`traffic_backend: cloudflare_https_experimental`. That backend has been removed
+and can no longer be started, but such saved profiles still validate offline and
+are applied at boot as before. Schemas 1/2/3/4/5 remain offline-compatible.
 
 Live progress reports phase, the actual zero-based timing index and candidate
 position/total, verification round, elapsed time, reconnect countdown and received
-application payload/traffic time. Busy status never queries a driver locked during
+payload/traffic time. Busy status never queries a driver locked during
 reopen. Cancel remains responsive and shows restoration in progress; committed
 manual/factory/profile operations are not advertised as cancellable. No completion
 ETA or sender/wire rate is inferred from these counters. The progress modal closes
@@ -114,19 +81,6 @@ before the result modal opens. An unchanged-current public pass leads with
 **Calibration saved**. Cancelled, inconclusive, corruption and failed outcomes
 cannot use either success heading.
 
-This is an **off-device source-preparation snapshot, not a production release**.
-Prior five bounded Cloudflare host samples established feasibility only: there
-is no fleet quota/SLA or established permission for repeated fleet calibration.
-Cloudflare sees the client's IP/access metadata. Explicit consent does not imply
-operator endorsement. The earlier HTTPS10 trial verified target TLS/runtime,
-genuine CRC repair/save, cancellation and warm boot; those sealed receipts are
-not hardware acceptance of this compact UI revision. The retained UX11 pair
-passed scoped manual save/warm-boot/exact-original restoration and nonvisual
-lifecycle checks; appearance and live receive/recovery/Cancel remain pending.
-This compact timing-row revision needs independently packaged validation and
-fresh authorized installation/UI checks. No new public sampling is part of
-source preparation. Frozen accepted8a/manual9/HTTPS10/UX11 artifacts and other
-owners' combined upgrade selections are unchanged.
 Calibration interrupts onboard networking and may disrupt playback/transfers.
 The onboard port needs an IPv4 address; if bad timing prevents DHCP, first
 configure a suitable manual address in the existing Network connection dialog.
@@ -185,7 +139,7 @@ candidates terminate early. A promising candidate must then pass two complete
 20-second receive checks, with a PHY reopen between them. Each full check needs
 at least20MB,18-21 seconds, an actual8-12Mbps receive rate, zero CRC, and matching
 onboard interface/source/index/generation evidence. Public congestion, busy
-servers, DNS failure, timeout, low traffic and link/identity changes are
+servers, timeout, low traffic and link/identity changes are
 inconclusive: they do not reject timing and cause restoration rather than retries.
 The first repeatedly verified candidate is automatically saved, with an explicit
 reduced-evidence profile type; this does not certify gigabit throughput.
@@ -224,32 +178,8 @@ attempts. Full verification rounds must fit the remaining budget before starting
 a candidate; otherwise the result is explicitly inconclusive (use a LAN peer).
 Jobs have a 1500-second policy deadline as well as connection/command deadlines.
 There are no scheduled public tests.
-Preset DNS lookup occurs only after selection and explicit test consent, in the
-asynchronous worker with a five-second lookup deadline and cancellable owned
-resolver process. Every returned IPv4 must be public; private, loopback,
-multicast and invalid results are rejected. Custom entry remains numeric-only.
-No alternate IP, port or server is silently tried on failure. DNS, busy/refused,
-unavailable and unsupported-protocol errors are explicit; a preset is not a
-promise that a server is currently available.
-
-Directory snapshot: fetched2026-11-22T00:36:11Z (UTC),12 table rows/30 hosts in
-Europe, Africa, Asia and Americas; source test dates are10/2026. The full source
-SHA256 is `e358d78ccde56fb9f81c902c0f9c745f32c69926808da807b755f6934a326493`.
-All listed hosts, TCP/UDP distinctions and port ranges are retained.
-Two IPv6-only Scaleway hosts remain visible with an unsupported explanation;
-the [operator's test-sites page](http://ping.scaleway.com/) confirms their
-address families. Three out-of-service listings also remain visible, with their
-dated status and an explicit warning before testing. There are28 protocol/family
-compatible entries, not28 independently tested or guaranteed available servers.
-Reverse-mode, rate-limit or authentication refusal is reported honestly.
-No DNS or traffic probe occurs while listing servers. Catalogue responses are
-paginated to stay within the local8KiB control-message bound.
-
-Before releasing an updated snapshot, fetch the complete table and independently
-compare every hostname, provider, region, address-family annotation and listed
-port/range with the compiled catalogue. Retain source date/attribution and status,
-including unsupported/out-of-service entries. Do not substitute resolved IPv4
-addresses or introduce live background fetching or silent fallback.
+No alternate IP, port or server is silently tried on failure. Busy/refused,
+unavailable and unsupported-protocol errors are explicit.
 Scan progress and cancellation stay responsive during PHY reopen; traffic probes
 wait for an available onboard link/IPv4 after reopening.
 Factory-setting/profile transactions already in progress are not cancellable;
