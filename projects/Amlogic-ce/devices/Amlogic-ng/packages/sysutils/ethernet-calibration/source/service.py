@@ -329,8 +329,10 @@ class Service:
             applied = False
             def apply():
                 nonlocal applied
-                applied = True
+                # A rejected write is already rolled back by the driver; reopening again would
+                # only add another link drop.
                 adapter.write('profile ' + str(index))
+                applied = True
                 cap = adapter.capabilities()
                 if cap['lease'] or cap.get('error') or cap['index'] != index:
                     raise CalibrationError('Driver did not accept manually entered timing')
@@ -393,22 +395,24 @@ class Service:
         if action == 'restore':
             profile = self.store.load('previous')
             index = validate_profile(profile, adapter.identity)
-            snapshot = self.store.snapshot()
             old_index = adapter.capabilities()['index']
-            self.store.save(profile, adapter.identity,
-                            lambda: adapter.write('profile ' + str(index)))
+            # Only save the restored timing once the link is back, so a reboot mid-check cannot
+            # keep a timing that never reconnected.
+            adapter.write('profile ' + str(index))
             try:
                 adapter.wait_ready(threading.Event())
                 capabilities = adapter.capabilities()
                 if (capabilities.get('error') or capabilities['index'] != index or
                         capabilities.get('lease') or not capabilities['applied']):
                     raise CalibrationError('Saved Ethernet setting was not applied')
-            except (OSError, CalibrationError):
-                # A restore that does not bring the link back must not stay saved for the next boot.
+                self.store.save(profile, adapter.identity, lambda: None)
+            except (OSError, CalibrationError) as error:
                 try:
-                    self.store.restore(snapshot)
-                finally:
                     adapter.write('profile ' + str(old_index) if old_index >= 0 else 'default')
+                    adapter.wait_ready(threading.Event())
+                except (OSError, CalibrationError) as rollback_error:
+                    raise CalibrationError('%s; the earlier timing was put back but Ethernet did '
+                                           'not reconnect (%s)' % (error, rollback_error)) from error
                 raise
             boot_status({'state': 'applied', 'index': index})
             self.health.reset()
