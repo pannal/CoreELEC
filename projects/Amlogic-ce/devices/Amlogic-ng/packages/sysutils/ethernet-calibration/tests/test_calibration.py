@@ -179,6 +179,17 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(cal.CandidateError):
             cal.verify_measurement(result, before, after, True, 30)
 
+    def test_reverse_test_accepts_server_without_retransmit_counter(self):
+        before = {'rx_bytes': 0, 'tx_bytes': 0, 'rx_packets': 0, 'crc:rx_crc': 0}
+        after = dict(before, rx_bytes=4_000_000_000, tx_bytes=4_000_000_000)
+        result = {'end': {'sum_sent': evidence(), 'sum_received': evidence()}}
+        for summary in result['end'].values():
+            summary['bits_per_second'] = summary.pop('bps')
+        del result['end']['sum_sent']['retransmits']
+        self.assertEqual(cal.verify_measurement(result, before, after, True, 30)['retransmits'], 0)
+        with self.assertRaises(cal.CalibrationError):
+            cal.verify_measurement(result, before, after, False, 30)
+
     def test_malformed_or_missing_verification_is_not_a_pass(self):
         for result in ({}, {'end': {}}, {'end': {'sum_received': evidence()}}):
             with self.assertRaises(cal.CalibrationError):
@@ -354,6 +365,7 @@ class TransactionTests(unittest.TestCase):
     def job(self):
         job = cal.Job(self.adapter, self.store, '192.168.50.10', 5201, False, mock.Mock())
         self.addCleanup(mock.patch.stopall)
+        mock.patch.object(cal, 'LINK_SETTLE_SECONDS', 0).start()
         mock.patch.object(cal, 'adapters', return_value=[self.adapter]).start()
         mock.patch.object(cal, 'run_command', return_value='192.168.50.10 dev eth0').start()
         mock.patch.object(cal.Job, 'reachable').start()
@@ -392,6 +404,28 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(self.adapter.index, 21)
         self.assertEqual(self.store.load()['index'], 21)
         self.assertFalse(self.adapter.lease)
+
+    def test_lan_link_training_crc_noise_does_not_reject_good_timings(self):
+        job = self.job()
+        crc = [0]
+        counters = self.adapter.counters
+
+        def ready(cancel, poll=None, require_address=False):
+            crc[0] += 2  # every reopen retrains the PHY and counts a few bad frames
+            if poll is not None:
+                poll()
+
+        def test(reverse, seconds, source):
+            if seconds == 2 and self.adapter.index not in (20, 21, 22, 23):
+                raise cal.CandidateError('CRC')
+            return evidence()
+
+        with mock.patch.object(self.adapter, 'counters',
+                               side_effect=lambda: dict(counters(), **{'crc:rx_crc': crc[0]})), \
+                mock.patch.object(self.adapter, 'wait_ready', side_effect=ready), \
+                mock.patch.object(job, 'test', side_effect=test):
+            job.run()
+        self.assertEqual(self.store.load()['index'], 21)
 
     def test_lan_scan_uses_fresh_ipv4_after_reopen(self):
         job = self.job()
@@ -817,6 +851,9 @@ class PublicRepairTests(unittest.TestCase):
         self.store.replace('active', self.original)
         self.store.replace('previous', self.older)
         self.worker = service.Service(self.store)
+        settle = mock.patch.object(cal, 'LINK_SETTLE_SECONDS', 0)
+        settle.start()
+        self.addCleanup(settle.stop)
         self.job = cal.PublicRepairJob(self.adapter, self.store, '1.1.1.1', 5201, True,
                                       self.worker.update)
         self.job.source = self.adapter.address()
@@ -869,7 +906,7 @@ class PublicRepairTests(unittest.TestCase):
         self.assertEqual(self.worker.result['phase'], 'public_complete')
         self.assertEqual(self.store.load()['index'], 0)
         self.assertEqual(len(self.store.load()['verification']['rounds']), 2)
-    def test_recovery_crc_advances_but_dhcp_timeout_alone_restores_originals(self):
+    def test_recovery_crc_is_link_noise_but_dhcp_timeout_alone_restores_originals(self):
         self.store.replace('previous', self.original)
         crc = 0
         original_counters = self.adapter.counters
@@ -887,8 +924,9 @@ class PublicRepairTests(unittest.TestCase):
         with mock.patch.object(self.adapter, 'counters', side_effect=counters), \
                 mock.patch.object(self.adapter, 'wait_ready', side_effect=recovery):
             self.run_job()
+        # CRC while the link retrains is not evidence; the settled measurement decides.
         self.assertEqual(self.worker.result['phase'], 'public_complete')
-        self.assertEqual(self.store.load()['index'], 1)
+        self.assertEqual(self.store.load()['index'], 0)
         self.store.replace('active', self.original)
         self.store.replace('previous', self.older)
         self.adapter.index = 30

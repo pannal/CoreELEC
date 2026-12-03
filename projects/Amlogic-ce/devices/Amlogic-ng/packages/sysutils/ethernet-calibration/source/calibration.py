@@ -44,7 +44,7 @@ SHARE_SCREEN_SECONDS = 15
 SHARE_VERIFY_SECONDS = 30
 SHARE_CLIENT_TIMEOUT = 5
 # The PHY reports a few CRC errors while the link trains, even at good timings.
-SHARE_LINK_SETTLE_SECONDS = 1.5
+LINK_SETTLE_SECONDS = 1.5
 # Large echoes give every candidate receive traffic even while the share's TCP is backed off.
 SHARE_PING_COUNT = 100
 SHARE_PING_BYTES = 1400
@@ -205,7 +205,8 @@ def verify_measurement(result, before, after, reverse, seconds):
         bps = received['bits_per_second']
         payload = received['bytes'] if reverse else sent['bytes']
         duration = received['seconds']
-        retransmits = sent['retransmits']
+        # In reverse mode the sender is the server; Windows iperf3 omits its retransmits.
+        retransmits = sent.get('retransmits', 0) if reverse else sent['retransmits']
         numbers = (bps, payload, duration, retransmits)
         if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
                for value in numbers):
@@ -656,6 +657,15 @@ class Job:
         finally:
             self.update({'activity': None, 'recovery_deadline': None})
 
+    def settle(self, poll=None):
+        """Skip link-training CRC noise before taking the baseline."""
+        deadline = time.monotonic() + LINK_SETTLE_SECONDS
+        while time.monotonic() < deadline:
+            if self.cancel.wait(0.2):
+                raise Cancelled('Calibration cancelled')
+            if poll is not None:
+                poll()
+
     def check_budget(self, seconds, tests=1):
         max_seconds = MAX_LAN_TRAFFIC_SECONDS
         max_bytes = MAX_LAN_TRAFFIC_BYTES
@@ -772,8 +782,9 @@ class Job:
                              'activity': 'applying'})
                 self.adapter.write('set ' + str(index))
                 try:
-                    baseline = self.adapter.counters()
-                    self.wait_ready(poll=lambda: self.reject_corruption(baseline))
+                    # CRC counted while the link retrains is noise, not timing evidence.
+                    self.wait_ready()
+                    self.settle()
                     source = self.adapter.address()
                     self.test(True, 2, source)
                     clean.add(index)
@@ -792,12 +803,14 @@ class Job:
                 rounds = []
                 try:
                     self.wait_ready()
+                    self.settle()
                     source = self.adapter.address()
                     for repetition in range(repetitions):
                         # Reopen between narrow-window rounds to verify reapplication too.
                         if repetition:
                             self.adapter.write('set ' + str(chosen))
                             self.wait_ready()
+                            self.settle()
                             source = self.adapter.address()
                         measurements = {}
                         for direction, reverse in (('send', False), ('receive', True)):
@@ -924,14 +937,6 @@ class ShareJob(Job):
             result.append(original)
         return result
 
-    def settle(self):
-        """Skip link-training CRC noise before taking the baseline."""
-        deadline = time.monotonic() + SHARE_LINK_SETTLE_SECONDS
-        while time.monotonic() < deadline:
-            if self.cancel.wait(0.2):
-                raise Cancelled('Calibration cancelled')
-            self.check()
-
     def echo_clean(self, index):
         """True when echoes came back intact, False on loss/CRC, None without replies."""
         if self.address is None:
@@ -960,7 +965,7 @@ class ShareJob(Job):
         except CandidateError as error:
             self.update({'candidate': index, 'candidate_error': str(error)})
             return False
-        self.settle()
+        self.settle(self.check)
         echoed = self.echo_clean(index)
         if echoed is False:
             return False
@@ -1015,7 +1020,7 @@ class ShareJob(Job):
     def verify(self, index):
         self.adapter.write('set ' + str(index))
         self.wait_ready(poll=self.check)
-        self.settle()
+        self.settle(self.check)
         self.wait_for_share()
         source = self.adapter.address()
         before = self.adapter.counters()
@@ -1441,14 +1446,13 @@ class PublicRepairJob(DiagnosticJob):
             if (cap['index'] != index or not cap['lease'] or not cap['applied'] or
                     cap['error'] or cap['generation'] != before['generation']):
                 raise CalibrationError('Ethernet timing changed during public recovery')
-            self.reject_corruption(before)
 
+        # CRC while the link retrains is noise; measure() baselines after the settle.
         try:
             self.wait_ready(poll=poll)
-        except CRCError:
-            raise
         except CandidateError as error:
             raise RecoveryTimeout('Ethernet did not recover at this timing') from error
+        self.settle(poll)
         found = adapters()
         cap = self.adapter.capabilities()
         if (len(found) != 1 or found[0].identity != self.adapter.identity or
