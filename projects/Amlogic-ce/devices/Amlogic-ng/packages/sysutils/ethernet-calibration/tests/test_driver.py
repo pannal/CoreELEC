@@ -80,7 +80,9 @@ static int kstrtoint(const char *s, int base, int *value) {
     *value = strtol(s, &end, base);
     return *end ? -EINVAL : 0;
 }
-static int meson_calibration_switch(struct meson_dwmac *d, int index) {
+static int netif_running(struct net_device *d) { return 1; }
+/* Variadic so the stub serves both the two- and three-argument driver revisions. */
+static int meson_calibration_switch(struct meson_dwmac *d, int index, ...) {
     assert(depth == 1);
     d->calibration_index = index;
     d->calibration_applied = true;
@@ -88,7 +90,7 @@ static int meson_calibration_switch(struct meson_dwmac *d, int index) {
 }
 static int meson_calibration_restore(struct meson_dwmac *d) {
     restores++;
-    return meson_calibration_switch(d, d->calibration_accepted);
+    return meson_calibration_switch(d, d->calibration_accepted, 0);
 }
 static void mod_delayed_work(void *w, struct delayed_work *d, unsigned long delay) {
     assert(d == &dw.calibration_timeout);
@@ -240,6 +242,189 @@ int main(int argc,char **argv) {
 '''
 
 
+SWITCHING = r'''
+#include <assert.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#define __iomem
+#define HZ 100UL
+#define EINVAL 22
+#define EBUSY 16
+#define ENOMEM 12
+#define ENODEV 19
+#define EOPNOTSUPP 95
+#define SPEED_1000 1000
+#define BIT(n) (1U << (n))
+#define REG_ETH_REG1_OFFSET 0x4
+#define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
+#define to_delayed_work(p) container_of(p,struct delayed_work,work)
+#define dev_warn(d,...) ((void)0)
+#define dev_err(d,...) (errors++)
+typedef unsigned int u32;
+struct work_struct { int unused; };
+struct delayed_work { struct work_struct work; };
+struct mutex { int held; };
+struct phy_device { u32 phy_id; int interface, link, speed; struct mutex lock; };
+struct meson_dwmac {
+    struct net_device *calibration_dev;
+    struct delayed_work calibration_timeout, calibration_reopen;
+    bool calibration_lease, calibration_applied, calibration_suspending;
+    bool calibration_reopen_pending;
+    int calibration_reopen_attempts;
+    unsigned long calibration_expires;
+    int calibration_error, calibration_index, calibration_accepted, calibration_interface;
+    u32 calibration_default_mc, calibration_default_delay, calibration_generation;
+    void *dev;
+    char *reg;
+};
+struct platform { void *bsp_priv; };
+struct stmmac_priv { struct platform *plat; struct phy_device *phydev; };
+struct net_device { struct stmmac_priv *priv; bool up; };
+struct device { struct net_device *ndev; };
+struct device_attribute { int unused; };
+static struct meson_dwmac dw;
+static struct platform plat = { &dw };
+static struct phy_device phy = { 0x001cc916, 7, 1, SPEED_1000 };
+static struct stmmac_priv priv = { &plat, &phy };
+static struct net_device ndev = { &priv, true };
+static struct device device = { &ndev };
+static unsigned int external_invert_flag;
+static void *system_wq;
+static unsigned long jiffies = 1000;
+static u32 regs[2], page, rx_delay, tx_delay;
+static int depth, opens, open_failures, writes, errors, sleeps;
+static int timeout_arms, timeout_cancels, reopen_arms, reopen_cancels;
+static void rtnl_lock(void) { assert(depth++ == 0); }
+static void rtnl_unlock(void) { assert(--depth == 0); }
+static void mutex_lock(struct mutex *m) { assert(depth == 1 && !m->held++); }
+static void mutex_unlock(struct mutex *m) { assert(m->held-- == 1); }
+static int phy_read(struct phy_device *p, int reg) {
+    assert(p->lock.held);
+    if (reg == 0x1f) return page;
+    if (page == 0xd08 && reg == 0x15) return rx_delay;
+    if (page == 0xd08 && reg == 0x11) return tx_delay;
+    return 0;
+}
+static int phy_write(struct phy_device *p, int reg, int value) {
+    assert(p->lock.held && reg == 0x1f);
+    page = value;
+    return 0;
+}
+static void writel(u32 value, char *addr) {
+    assert(phy.lock.held);
+    regs[(addr - dw.reg) / 4] = value;
+    writes++;
+}
+static struct net_device *to_net_dev(struct device *d) { return d->ndev; }
+static struct stmmac_priv *netdev_priv(struct net_device *d) { return d->priv; }
+static bool netif_running(struct net_device *d) { return d->up; }
+static void msleep(unsigned int ms) { sleeps++; }
+static int dev_open(struct net_device *d) {
+    assert(depth == 1);
+    opens++;
+    if (open_failures) { open_failures--; return -ENOMEM; }
+    d->up = true;
+    dw.calibration_applied = true;
+    return 0;
+}
+static void mod_delayed_work(void *w, struct delayed_work *d, unsigned long delay) {
+    if (d == &dw.calibration_timeout) timeout_arms++; else reopen_arms++;
+}
+static void cancel_delayed_work(struct delayed_work *d) {
+    if (d == &dw.calibration_timeout) timeout_cancels++; else reopen_cancels++;
+}
+static int sysfs_streq(const char *a, const char *b) { return !strcmp(a,b); }
+static int kstrtoint(const char *s, int base, int *value) {
+    char *end;
+    *value = strtol(s, &end, base);
+    return *end ? -EINVAL : 0;
+}
+'''
+
+SWITCHING_CASES = r'''
+static int command(const char *s) {
+    ssize_t ret = ce_calibration_store(&device, NULL, s, strlen(s));
+    return ret == (ssize_t)strlen(s) ? 0 : (int)ret;
+}
+int main(int argc, char **argv) {
+    static char bank[8];
+    const char *c = argv[1];
+    assert(argc == 2);
+    dw.calibration_dev = &ndev; dw.reg = bank; dw.calibration_interface = 7;
+    dw.calibration_default_mc = 0x1621; dw.calibration_default_delay = 0;
+    dw.calibration_index = dw.calibration_accepted = 30;
+    dw.calibration_applied = true;
+    if (!strcmp(c, "inplace")) {
+        assert(!command("begin") && !command("set 5"));
+        assert(regs[0] == 0x1621 && regs[1] == 5 << 16 && dw.calibration_generation == 1);
+        assert(!command("set 20") && regs[0] == 0x1629 && regs[1] == 4 << 16);
+        assert(dw.calibration_generation == 2 && dw.calibration_applied);
+        assert(!command("restore") && regs[0] == 0x1629 && regs[1] == 14 << 16);
+        assert(dw.calibration_index == 30 && !dw.calibration_lease && timeout_cancels);
+        assert(!opens && ndev.up && page == 0);
+    } else if (!strcmp(c, "slowlink")) {
+        phy.speed = 100;
+        assert(!command("profile 20") && regs[0] == 0x1621 && regs[1] == 4 << 16);
+        assert(dw.calibration_accepted == 20);
+        external_invert_flag = 1;
+        assert(!command("default") && regs[0] == 0x1621 && dw.calibration_accepted == -1);
+        phy.speed = SPEED_1000;
+        assert(!command("profile 3") && !command("default") && regs[0] == 0x1629);
+    } else if (!strcmp(c, "refused")) {
+        rx_delay = BIT(3);
+        assert(!command("begin"));
+        timeout_arms = 0;
+        assert(command("set 5") == -EOPNOTSUPP);
+        assert(dw.calibration_index == 30 && !writes && dw.calibration_error == -EOPNOTSUPP);
+        assert(dw.calibration_lease && timeout_arms == 1 && page == 0);
+        assert(!command("restore") && dw.calibration_index == 30 && writes == 2);
+        assert(command("profile 5") == -EOPNOTSUPP && dw.calibration_accepted == 30);
+    } else if (!strcmp(c, "notrunning")) {
+        ndev.up = false;
+        assert(!command("profile 9") && dw.calibration_index == 9 && dw.calibration_accepted == 9);
+        assert(!dw.calibration_applied && !writes && !opens);
+        assert(!command("begin") && !command("set 4"));
+        assert(command("accept") == -EINVAL && dw.calibration_lease);
+    } else if (!strcmp(c, "reopen")) {
+        ndev.up = false; open_failures = 3;
+        rtnl_lock();
+        assert(meson_calibration_reopen(&dw) == -ENOMEM);
+        rtnl_unlock();
+        assert(opens == 3 && sleeps == 2 && dw.calibration_reopen_pending);
+        assert(!dw.calibration_applied && dw.calibration_error == -ENOMEM && reopen_arms == 1);
+        assert(command("profile 7") == 0 && opens == 4 && ndev.up);
+        assert(!dw.calibration_reopen_pending && dw.calibration_reopen_attempts == 0);
+        assert(dw.calibration_index == 7 && dw.calibration_accepted == 7 && reopen_cancels);
+    } else if (!strcmp(c, "retry")) {
+        ndev.up = false; open_failures = 1000;
+        rtnl_lock();
+        meson_calibration_reopen(&dw);
+        rtnl_unlock();
+        dw.calibration_index = 12;
+        for (int i = 0; i < 20; i++)
+            meson_calibration_retry(&dw.calibration_reopen.work);
+        assert(reopen_arms == 12 && errors > 0 && dw.calibration_reopen_pending);
+        assert(dw.calibration_index == 30);
+        dw.calibration_suspending = true; open_failures = 0;
+        meson_calibration_retry(&dw.calibration_reopen.work);
+        assert(!ndev.up && reopen_arms == 13);
+        dw.calibration_suspending = false;
+        meson_calibration_retry(&dw.calibration_reopen.work);
+        assert(ndev.up && !dw.calibration_reopen_pending && dw.calibration_index == 30);
+    } else {
+        return 2;
+    }
+    assert(depth == 0 && !phy.lock.held);
+    return 0;
+}
+'''
+
+
 @unittest.skipUnless(SOURCE and shutil.which('cc'), 'Requires prepared kernel source and host cc')
 class DriverTests(unittest.TestCase):
     @classmethod
@@ -258,6 +443,13 @@ class DriverTests(unittest.TestCase):
                             function(meson, 'static ssize_t ce_calibration_store(') + WATCHDOG_CASES,
                 'resume': RESUME + function(main, 'int stmmac_resume(') + RESUME_CASES,
             }
+            if 'static int meson_calibration_reopen(' in meson:
+                programs['switching'] = SWITCHING + ''.join(
+                    line + '\n' for line in meson.splitlines() if line.startswith('#define CALIBRATION_')) + ''.join(function(meson, signature) for signature in (
+                    'static int meson_calibration_check(', 'static void meson_calibration_write(',
+                    'static int meson_calibration_reopen(', 'static int meson_calibration_switch(',
+                    'static int meson_calibration_restore(', 'static void meson_calibration_retry(',
+                    'static ssize_t ce_calibration_store(')) + SWITCHING_CASES
             for name, text in programs.items():
                 path = cls.directory / (label + '-' + name + '.c')
                 path.write_text(text)
@@ -284,7 +476,7 @@ class DriverTests(unittest.TestCase):
         result = subprocess.run([str(self.binaries['candidate', group]), scenario],
                                 capture_output=True, preexec_fn=no_core)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
-        if REFERENCE:
+        if REFERENCE and ('reference', group) in self.binaries:
             old = subprocess.run([str(self.binaries['reference', group]), scenario],
                                  capture_output=True, preexec_fn=no_core)
             self.assertEqual(old.returncode == 0, reference_passes,
@@ -314,6 +506,24 @@ class DriverTests(unittest.TestCase):
     def test_unsupported_resume_preserves_vendor_reopen_path(self):
         self.check('resume', 'unsupported', True)
 
+
+    def test_timing_switch_writes_registers_in_place_without_reopen(self):
+        self.check('switching', 'inplace')
+
+    def test_live_switch_keeps_fix_mac_speed_adjustment_for_slow_links(self):
+        self.check('switching', 'slowlink')
+
+    def test_refused_timing_keeps_registers_and_rearms_lease(self):
+        self.check('switching', 'refused')
+
+    def test_stopped_interface_defers_timing_and_refuses_accept(self):
+        self.check('switching', 'notrunning')
+
+    def test_failed_reopen_is_reported_and_next_command_recovers(self):
+        self.check('switching', 'reopen')
+
+    def test_reopen_retry_is_bounded_waits_for_resume_and_restores_accepted(self):
+        self.check('switching', 'retry')
 
 if __name__ == '__main__':
     unittest.main()
