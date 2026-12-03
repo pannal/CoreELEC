@@ -1054,21 +1054,74 @@ class ShareJob(Job):
                 'generation': cap['generation'], 'interface': self.adapter.name}
 
     @staticmethod
-    def segment(tested, original):
-        """Widest run of clean samples in one half, with no rejected sample inside it."""
-        best, best_key = None, None
+    def runs(tested):
+        """Contiguous clean runs inside one inversion bank; untested timings break a run."""
         for base in (0, 16):
             run = []
-            for index in sorted(item for item in tested if base <= item < base + 16) + [None]:
-                if index is not None and tested[index]:
+            for index in range(base, base + 16):
+                if tested.get(index):
                     run.append(index)
                     continue
                 if run:
-                    key = (len(run), run[-1] - run[0], run[0] <= original <= run[-1])
-                    if best_key is None or key > best_key:
-                        best, best_key = list(run), key
+                    yield base, run
                 run = []
+            if run:
+                yield base, run
+
+    @classmethod
+    def segment(cls, tested, original):
+        """Widest clean run of any width, used once every timing has been screened."""
+        best, best_key = None, None
+        for _, run in cls.runs(tested):
+            key = (len(run), run[0] <= original <= run[-1])
+            if best_key is None or key > best_key:
+                best, best_key = run, key
         return best
+
+    @classmethod
+    def bounded(cls, tested, original):
+        """Widest clean run of two or more whose edges are confirmed by a failure or the bank edge."""
+        best, best_key = None, None
+        for base, run in cls.runs(tested):
+            if len(run) < 2:
+                continue
+            if run[0] > base and tested.get(run[0] - 1) is not False:
+                continue
+            if run[-1] < base + 15 and tested.get(run[-1] + 1) is not False:
+                continue
+            key = (len(run), run[0] <= original <= run[-1])
+            if best_key is None or key > best_key:
+                best, best_key = run, key
+        return best
+
+    def probe(self, tested, index):
+        self.update({'phase': 'share_scanning', 'candidate': index,
+                     'candidate_number': len(tested) + 1, 'candidate_total': len(SHARE_CANDIDATES),
+                     'activity': 'applying'})
+        tested[index] = self.screen(index)
+        return tested[index]
+
+    def search(self, tested, seed):
+        """Screen highest first and stop at the first bounded clean window of two or more.
+
+        A clean saved timing seeds the search: its neighbours are screened outwards until
+        each edge fails or reaches the bank edge. Isolated clean timings are too marginal to
+        stop for, so they are chosen only after every timing has been screened.
+        """
+        if 0 <= seed <= 31 and seed not in tested and self.probe(tested, seed):
+            bank = seed // 16 * 16
+            for step in (1, -1):
+                index = seed + step
+                while bank <= index < bank + 16:
+                    clean = tested[index] if index in tested else self.probe(tested, index)
+                    if not clean:
+                        break
+                    index += step
+        for index in SHARE_CANDIDATES:
+            if self.bounded(tested, seed):
+                return
+            if index not in tested:
+                self.probe(tested, index)
 
     def run(self):
         lease = None
@@ -1091,20 +1144,14 @@ class ShareJob(Job):
                 original = capabilities['default_index']
             hints = self.hints(original)
             preferred = hints[0]
-            order = SHARE_CANDIDATES
             self.adapter.write('begin')
             lease = threading.Thread(target=self.keepalive, daemon=True)
             lease.start()
             tested = {}
-
-            for number, index in enumerate(order, 1):
-                self.update({'phase': 'share_scanning', 'candidate': index,
-                             'candidate_number': number, 'candidate_total': len(order),
-                             'activity': 'applying'})
-                tested[index] = self.screen(index)
             rounds = []
             for _ in range(MAX_VERIFICATION_ATTEMPTS):
-                run = self.segment(tested, preferred)
+                self.search(tested, preferred)
+                run = self.bounded(tested, preferred) or self.segment(tested, preferred)
                 if not run:
                     break
                 window = [run[0], run[-1]]

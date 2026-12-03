@@ -1694,29 +1694,62 @@ class ShareJobTests(unittest.TestCase):
         self.assertTrue(self.updates[-1]['changed'])
         self.assertGreater(self.updates[-1]['receive_bps'], cal.MIN_SHARE_BPS)
 
-    def test_all_timings_are_screened_highest_first_and_saved_narrow_window_is_reverified(self):
+    def sets(self):
+        return [int(command.split()[1]) for command in self.adapter.commands
+                if command.startswith('set ')]
+
+    def test_clean_saved_timing_seeds_window_and_both_edges_are_confirmed(self):
         self.adapter.good = {29, 30}
         self.store.replace('active', profile(30))
         self.adapter.write('set 7')
         self.adapter.commands.clear()
         self.job().run()
-        sets = [command for command in self.adapter.commands if command.startswith('set ')]
-        self.assertEqual(sets[:32], ['set %d' % index for index in range(31, -1, -1)])
+        self.assertEqual(self.sets(), [30, 31, 29, 28, 30, 30])
         saved = self.store.load()
         self.assertEqual((saved['index'], saved['window']), (30, [29, 30]))
         self.assertEqual(len(saved['verification']['rounds']), 2)
         self.assertFalse(self.updates[-1]['changed'])
 
-    def test_full_sweep_finds_narrow_window_between_every_fourth_timing(self):
-        self.adapter.good = {3, 4}
+    def test_search_from_broken_timing_stops_at_first_bounded_window(self):
+        self.adapter.good = {30, 31, 3, 4, 5, 6, 7}
+        self.adapter.write('set 0')
+        self.adapter.commands.clear()
         self.job().run()
-        scanning = [update for update in self.updates if update.get('phase') == 'share_scanning' and
-                    update.get('activity') == 'applying']
-        self.assertEqual([update['candidate'] for update in scanning], list(range(31, -1, -1)))
-        self.assertEqual({update['candidate_total'] for update in scanning}, {32})
+        scanning = [update['candidate'] for update in self.updates
+                    if update.get('phase') == 'share_scanning' and update.get('activity') == 'applying']
+        self.assertEqual(scanning, [0, 31, 30, 29])
         saved = self.store.load()
-        self.assertEqual((saved['index'], saved['window']), (3, [3, 4]))
+        self.assertEqual((saved['index'], saved['window']), (30, [30, 31]))
+        self.assertTrue(self.updates[-1]['changed'])
+
+    def test_bank_edge_bounds_a_window_without_screening_the_other_bank(self):
+        self.adapter.good = {16, 17, 18, 15, 14}
+        self.job().run()
+        self.assertEqual(self.sets()[:-1], [30, 31] + list(range(29, 15, -1)))
+        self.assertEqual(self.store.load()['window'], [16, 18])
+
+    def test_isolated_clean_timing_is_skipped_unless_nothing_better_exists(self):
+        self.adapter.good = {25, 11, 10}
+        self.job().run()
+        self.assertEqual(self.store.load()['window'], [10, 11])
+        self.assertEqual(min(self.sets()), 9)
+        self.adapter.good = {25}
+        self.adapter.write('set 30')
+        self.store = cal.ProfileStore(tempfile.mkdtemp(dir=self.temporary.name))
+        self.adapter.commands.clear()
+        self.job().run()
+        self.assertEqual(sorted(set(self.sets())), list(range(32)))
+        saved = self.store.load()
+        self.assertEqual((saved['index'], saved['window']), (25, [25, 25]))
         self.assertEqual(len(saved['verification']['rounds']), 2)
+
+    def test_untested_gaps_never_join_clean_runs(self):
+        tested = {31: True, 29: True, 28: True, 27: False, 30: None}
+        tested.pop(30)
+        self.assertEqual(list(cal.ShareJob.runs(tested)), [(16, [28, 29]), (16, [31])])
+        self.assertIsNone(cal.ShareJob.bounded(tested, 30))
+        tested[30] = False
+        self.assertEqual(cal.ShareJob.bounded(tested, 30), [28, 29])
 
     def test_full_sweep_at_hardware_recovery_times_fits_the_time_limit(self):
         def ready(cancel, poll=None, require_address=False):
@@ -1732,11 +1765,11 @@ class ShareJobTests(unittest.TestCase):
             if not good:
                 raise cal.CandidateError('Gigabit link/address did not recover')
 
-        self.adapter.good = {27, 28}
+        self.adapter.good = {1, 2}
         started = self.clock.now
         with mock.patch.object(self.adapter, 'wait_ready', side_effect=ready):
             self.job().run()
-        self.assertEqual(self.store.load()['window'], [27, 28])
+        self.assertEqual(self.store.load()['window'], [1, 2])
         self.assertGreater(self.clock.now - started, 14 * 60)
         self.assertLess(self.clock.now - started, cal.SHARE_MAX_JOB_SECONDS)
 
