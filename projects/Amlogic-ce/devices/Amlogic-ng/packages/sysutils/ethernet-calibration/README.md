@@ -29,10 +29,14 @@ counters, and starts with `{"action": "start", "backend": "share", "address":
 "<share IPv4 or null>"}`. When an address is given, `ip route get` must use the
 onboard adapter, otherwise nothing changes (`reason: not_onboard`).
 
-The search screens every timing index once, from 31 down to 0, so even a
-one- or two-index clean window is found. The saved, previous and current timings
-are used only to break ties and to choose which timing to verify. Clean runs are
-taken within one half (0-15 or 16-31). A candidate is rejected on any CRC increase and passes
+The search screens from 31 down to 0 and stops at the first bounded clean
+window: two or more adjacent clean timings within one half (0-15 or 16-31) whose
+edges are a rejected timing or the edge of the half. If the saved timing (else
+the current one) screens clean it is tried first and its neighbours are screened
+outwards until both edges are confirmed. A single isolated clean timing is too
+marginal to stop for; it is chosen only if the whole range finds nothing wider.
+The saved, previous and current timings otherwise only break ties and choose
+which timing to verify. A candidate is rejected on any CRC increase and passes
 after at least 64 MiB onboard receive in 2-15 s. The middle of the window is then
 verified for 30 s with zero CRC errors, at least 200 Mbit/s onboard receive and
 at least 90% of the add-on's reported bytes on the onboard counters. Windows
@@ -44,8 +48,9 @@ prefer the saved timing. The result is saved as schema 5,
 the saved profiles. The share is never written to.
 
 On hardware a timing that breaks the link takes about 27 s to screen (link and
-DHCP recovery time out) and a good one about 14 s, so a full sweep takes about
-15 minutes and up to about 17 with a verification retry. Share jobs have a
+DHCP recovery time out) and a good one about 14 s. A window near the top or
+around the saved timing is found in a few minutes; the worst case, a full
+sweep, takes about 15 minutes and up to about 17 with a verification retry. Share jobs have a
 25-minute limit, inside the add-on's 30-minute share-reader limit.
 
 LAN iPerf3 calibration now opens a 3-second TCP connection to the server on the
