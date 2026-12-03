@@ -13,6 +13,7 @@ import select
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -749,6 +750,21 @@ class Job:
         if any(value for key, value in delta.items() if key.startswith('crc:')):
             raise CRCError('CRC errors detected; skipping this setting')
 
+    def release_lease(self):
+        """Put the pre-test timing back without hiding why the test stopped."""
+        reason = sys.exc_info()[1]
+        try:
+            if self.adapter.capabilities()['lease']:
+                self.adapter.write('restore')
+        except (OSError, CalibrationError) as error:
+            logging.getLogger('ethernet-calibration').error(
+                'Restoring the previous Ethernet timing failed: %s', error)
+            if reason is None:
+                raise
+            raise CalibrationError('%s; putting the previous Ethernet timing back also failed '
+                                   '(%s). Restart the device if Ethernet stays disconnected'
+                                   % (reason, error)) from reason
+
     def run(self):
         if self.public:
             raise CalibrationError('Full calibration and saving require a wired LAN server')
@@ -852,8 +868,8 @@ class Job:
             self.lease_stop.set()
             if lease is not None:
                 lease.join()
-                if not accepted and self.adapter.capabilities()['lease']:
-                    self.adapter.write('restore')
+                if not accepted:
+                    self.release_lease()
 
 
 class ShareJob(Job):
@@ -1210,8 +1226,8 @@ class ShareJob(Job):
             self.lease_stop.set()
             if lease is not None:
                 lease.join()
-                if not accepted and self.adapter.capabilities()['lease']:
-                    self.adapter.write('restore')
+                if not accepted:
+                    self.release_lease()
 
 
 class DiagnosticReceiver:
@@ -1625,8 +1641,8 @@ class PublicRepairJob(DiagnosticJob):
             self.lease_stop.set()
             if lease is not None:
                 lease.join()
-                if not accepted and self.adapter.capabilities()['lease']:
-                    self.adapter.write('restore')
+                if not accepted:
+                    self.release_lease()
 
 
 class Health:

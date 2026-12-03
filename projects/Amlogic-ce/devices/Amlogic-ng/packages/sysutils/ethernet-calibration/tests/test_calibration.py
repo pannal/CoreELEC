@@ -367,6 +367,48 @@ class TransactionTests(unittest.TestCase):
                 self.assertEqual(slot_bytes(self.store), before)
                 self.assertEqual(writes, ['profile 29', 'profile 28'])
 
+    def test_restore_saves_only_after_the_link_is_back(self):
+        self.store.replace('active', public_profile(28))
+        self.store.replace('previous', profile())
+        self.adapter.index = 28
+        saved_during_check = []
+        def ready(*_):
+            saved_during_check.append(self.store.load()['index'])
+        worker = service.Service(self.store)
+        with mock.patch.object(self.adapter, 'wait_ready', side_effect=ready), \
+                mock.patch.object(service, 'boot_status'):
+            worker.run_control('restore', self.adapter)
+        self.assertEqual(worker.result['phase'], 'restored')
+        self.assertEqual(saved_during_check, [28])
+        self.assertEqual(self.store.load()['index'], 29)
+
+    def test_restore_reports_when_the_rollback_does_not_reconnect_either(self):
+        self.store.replace('active', public_profile(28))
+        self.store.replace('previous', profile())
+        self.adapter.index = 28
+        worker = service.Service(self.store)
+        with mock.patch.object(self.adapter, 'wait_ready',
+                               side_effect=cal.CandidateError('Gigabit link did not recover')), \
+                mock.patch.object(service, 'boot_status'):
+            worker.run_control('restore', self.adapter)
+        self.assertEqual(worker.result['phase'], 'failed')
+        self.assertIn('did not reconnect', worker.result['error'])
+        self.assertEqual(self.adapter.index, 28)
+        self.assertEqual(self.store.load()['index'], 28)
+
+    def test_failed_lease_restore_keeps_the_reason_the_test_stopped(self):
+        job = cal.Job.__new__(cal.Job)
+        job.adapter = self.adapter
+        self.adapter.lease = True
+        with mock.patch.object(self.adapter, 'write', side_effect=OSError('reopen failed')):
+            with self.assertRaises(cal.CalibrationError) as caught:
+                try:
+                    raise cal.Cancelled('Calibration cancelled')
+                finally:
+                    job.release_lease()
+        self.assertIn('Calibration cancelled', str(caught.exception))
+        self.assertIn('reopen failed', str(caught.exception))
+
     def test_invalid_old_identity_does_not_prevent_verified_recalibration(self):
         self.store.replace('active', profile(identity={'backend': 'old'}))
         self.store.save(profile(), self.adapter.identity, mock.Mock())
@@ -1444,6 +1486,17 @@ class ManualTimingTests(unittest.TestCase):
             with self.assertRaisesRegex(cal.CalibrationError,'restoration also failed'):
                 self.worker.control('manual',self.adapter,31)
         self.assertEqual(slot_bytes(self.store),before)
+
+    def test_rejected_manual_write_does_not_reopen_again(self):
+        writes = []
+        def command(value):
+            writes.append(value)
+            raise OSError('driver rejected timing')
+        with mock.patch.object(self.adapter, 'write', side_effect=command):
+            with self.assertRaises(OSError):
+                self.worker.control('manual', self.adapter, 5)
+        self.assertEqual(writes, ['profile 5'])
+        self.assertIsNone(self.store.load())
 
     def test_manual_profile_cannot_apply_to_another_adapter(self):
         value=self.manual()
