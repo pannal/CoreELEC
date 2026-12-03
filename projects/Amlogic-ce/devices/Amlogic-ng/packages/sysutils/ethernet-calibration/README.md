@@ -266,13 +266,13 @@ python3 -m unittest discover -s projects/Amlogic-ce/devices/Amlogic-ng/packages/
 ```
 
 The actual-C host regressions additionally require `cc` and
-`CE_CALIBRATION_KERNEL_SOURCE` pointing to the pinned, patched kernel tree.
+`CE_CALIBRATION_KERNEL_SOURCE` pointing to a kernel tree with the calibration patch.
 `CE_CALIBRATION_REFERENCE_SOURCE` can point to the previous native tree for
 negative controls. These tests simulate RTNL interleaving and NAPI/admin state;
 they do not replace coordinated driver or suspend/resume hardware validation.
 
-The NG package patches use the pinned `pannal/service.coreelec.settings` and
-`pannal/linux-amlogic` sources. The addon patch includes focused Kodi-client
+The NG package patches apply to the `pannal/service.coreelec.settings` and
+`pannal/linux-amlogic` sources that the build fetches. The addon patch includes focused Kodi-client
 tests runnable with its existing unittest harness. Before release, coordinate
 on-box validation of the local UI, all cancellation/lease paths, cold boot DHCP,
 suspend/resume, and an ordinary update that replaces the DTB. Do not install or

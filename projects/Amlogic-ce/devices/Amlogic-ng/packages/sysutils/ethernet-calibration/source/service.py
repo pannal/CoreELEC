@@ -393,13 +393,23 @@ class Service:
         if action == 'restore':
             profile = self.store.load('previous')
             index = validate_profile(profile, adapter.identity)
+            snapshot = self.store.snapshot()
+            old_index = adapter.capabilities()['index']
             self.store.save(profile, adapter.identity,
                             lambda: adapter.write('profile ' + str(index)))
-            adapter.wait_ready(threading.Event())
-            capabilities = adapter.capabilities()
-            if (capabilities.get('error') or capabilities['index'] != index or
-                    capabilities.get('lease') or not capabilities['applied']):
-                raise CalibrationError('Saved Ethernet setting was not applied')
+            try:
+                adapter.wait_ready(threading.Event())
+                capabilities = adapter.capabilities()
+                if (capabilities.get('error') or capabilities['index'] != index or
+                        capabilities.get('lease') or not capabilities['applied']):
+                    raise CalibrationError('Saved Ethernet setting was not applied')
+            except (OSError, CalibrationError):
+                # A restore that does not bring the link back must not stay saved for the next boot.
+                try:
+                    self.store.restore(snapshot)
+                finally:
+                    adapter.write('profile ' + str(old_index) if old_index >= 0 else 'default')
+                raise
             boot_status({'state': 'applied', 'index': index})
             self.health.reset()
             self.update({'phase': 'restored'})

@@ -341,20 +341,31 @@ class TransactionTests(unittest.TestCase):
     def test_restore_reports_failed_link_or_driver_application_not_success(self):
         for failed_link in (True, False):
             with self.subTest(failed_link=failed_link):
+                self.store.replace('active', public_profile(28))
                 self.store.replace('previous', profile())
+                self.adapter.index = 28
+                before = slot_bytes(self.store)
                 worker = service.Service(self.store)
+                writes = []
+                write = self.adapter.write
+                def recording(value):
+                    writes.append(value)
+                    write(value)
                 with mock.patch.object(self.adapter, 'wait_ready',
                         side_effect=cal.CandidateError('Gigabit link did not recover')
                         if failed_link else None), \
                         mock.patch.object(self.adapter, 'capabilities',
-                            return_value={'index': 29, 'applied': False}), \
+                            side_effect=[{'index': 28, 'applied': True},
+                                         {'index': 29, 'applied': False}]), \
+                        mock.patch.object(self.adapter, 'write', side_effect=recording), \
                         mock.patch.object(service, 'boot_status') as receipt:
                     worker.run_control('restore', self.adapter)
                 self.assertEqual(worker.result['phase'], 'failed')
                 self.assertIn('did not recover' if failed_link else 'not applied',
                               worker.result['error'])
                 receipt.assert_not_called()
-                self.assertEqual(self.store.load()['index'], 29)
+                self.assertEqual(slot_bytes(self.store), before)
+                self.assertEqual(writes, ['profile 29', 'profile 28'])
 
     def test_invalid_old_identity_does_not_prevent_verified_recalibration(self):
         self.store.replace('active', profile(identity={'backend': 'old'}))
