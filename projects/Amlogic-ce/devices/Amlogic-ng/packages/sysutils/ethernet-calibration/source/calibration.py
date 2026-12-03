@@ -53,7 +53,12 @@ SHARE_PING_INTERVAL = 0.02
 SHARE_PING_MIN_REPLIES = 90
 SHARE_RESUME_SECONDS = 60
 SHARE_RESUME_BYTES = 4 * 1024 ** 2
-SHARE_COARSE = tuple(range(2, 32, 4))
+# Screen every timing, highest first.
+SHARE_CANDIDATES = tuple(range(31, -1, -1))
+# A full sweep takes ~15 min on hardware (bad timings ~27 s each for failed link/DHCP
+# recovery, good ~14 s) plus ~45 s per verification and a retry; ~17 min worst seen.
+# Stay under the settings add-on's 30 min share-reader limit.
+SHARE_MAX_JOB_SECONDS = 25 * 60
 
 
 class CalibrationError(Exception):
@@ -924,7 +929,7 @@ class ShareJob(Job):
         self.lease_error = None
         self.traffic_seconds = 0
         self.traffic_bytes = 0
-        self.deadline = time.monotonic() + MAX_JOB_SECONDS
+        self.deadline = time.monotonic() + SHARE_MAX_JOB_SECONDS
         self.scan_probe = False
         self.last_measurement = None
         self.client_bytes = 0
@@ -1142,32 +1147,17 @@ class ShareJob(Job):
                 original = capabilities['default_index']
             hints = self.hints(original)
             preferred = hints[0]
-            order = hints + [index for index in SHARE_COARSE if index not in hints]
+            order = SHARE_CANDIDATES
             self.adapter.write('begin')
             lease = threading.Thread(target=self.keepalive, daemon=True)
             lease.start()
             tested = {}
 
-            def probe(index):
-                number = len(tested) + 1
+            for number, index in enumerate(order, 1):
                 self.update({'phase': 'share_scanning', 'candidate': index,
-                             'candidate_number': number,
-                             'candidate_total': max(len(order) + 4, number),
+                             'candidate_number': number, 'candidate_total': len(order),
                              'activity': 'applying'})
                 tested[index] = self.screen(index)
-                return tested[index]
-
-            for index in order:
-                probe(index)
-            run = self.segment(tested, preferred)
-            if run:
-                base = run[0] // 16 * 16
-                low = run[0] - 1
-                while low >= base and low not in tested and probe(low):
-                    low -= 1
-                high = run[-1] + 1
-                while high < base + 16 and high not in tested and probe(high):
-                    high += 1
             rounds = []
             for _ in range(MAX_VERIFICATION_ATTEMPTS):
                 run = self.segment(tested, preferred)

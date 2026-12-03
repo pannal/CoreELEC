@@ -29,9 +29,10 @@ counters, and starts with `{"action": "start", "backend": "share", "address":
 "<share IPv4 or null>"}`. When an address is given, `ip route get` must use the
 onboard adapter, otherwise nothing changes (`reason: not_onboard`).
 
-The search tries the saved, previous and current timings first, then every
-fourth index (2, 6, ... 30), and expands outward from the widest clean run in
-one half (0-15 or 16-31). A candidate is rejected on any CRC increase and passes
+The search screens every timing index once, from 31 down to 0, so even a
+one- or two-index clean window is found. The saved, previous and current timings
+are used only to break ties and to choose which timing to verify. Clean runs are
+taken within one half (0-15 or 16-31). A candidate is rejected on any CRC increase and passes
 after at least 64 MiB onboard receive in 2-15 s. The middle of the window is then
 verified for 30 s with zero CRC errors, at least 200 Mbit/s onboard receive and
 at least 90% of the add-on's reported bytes on the onboard counters. Windows
@@ -41,6 +42,11 @@ prefer the saved timing. The result is saved as schema 5,
 `no_traffic` (the add-on stopped reporting or no bytes arrived), `too_slow`,
 `not_onboard` or `no_timing`; all of them restore the previous timing and keep
 the saved profiles. The share is never written to.
+
+On hardware a timing that breaks the link takes about 27 s to screen (link and
+DHCP recovery time out) and a good one about 14 s, so a full sweep takes about
+15 minutes and up to about 17 with a verification retry. Share jobs have a
+25-minute limit, inside the add-on's 30-minute share-reader limit.
 
 LAN iPerf3 calibration now opens a 3-second TCP connection to the server on the
 onboard adapter before `begin`, so a stopped server fails immediately with
