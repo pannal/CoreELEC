@@ -1887,18 +1887,51 @@ class ShareJobTests(unittest.TestCase):
         self.assertTrue(self.updates[-1]['changed'])
         self.assertGreater(self.updates[-1]['receive_bps'], cal.MIN_SHARE_BPS)
 
-    def test_saved_timing_is_tried_first_and_narrow_window_is_reverified(self):
+    def test_all_timings_are_screened_highest_first_and_saved_narrow_window_is_reverified(self):
         self.adapter.good = {29, 30}
         self.store.replace('active', profile(30))
         self.adapter.write('set 7')
         self.adapter.commands.clear()
         self.job().run()
         sets = [command for command in self.adapter.commands if command.startswith('set ')]
-        self.assertEqual(sets[0], 'set 30')
+        self.assertEqual(sets[:32], ['set %d' % index for index in range(31, -1, -1)])
         saved = self.store.load()
         self.assertEqual((saved['index'], saved['window']), (30, [29, 30]))
         self.assertEqual(len(saved['verification']['rounds']), 2)
         self.assertFalse(self.updates[-1]['changed'])
+
+    def test_full_sweep_finds_narrow_window_between_every_fourth_timing(self):
+        self.adapter.good = {3, 4}
+        self.job().run()
+        scanning = [update for update in self.updates if update.get('phase') == 'share_scanning' and
+                    update.get('activity') == 'applying']
+        self.assertEqual([update['candidate'] for update in scanning], list(range(31, -1, -1)))
+        self.assertEqual({update['candidate_total'] for update in scanning}, {32})
+        saved = self.store.load()
+        self.assertEqual((saved['index'], saved['window']), (3, [3, 4]))
+        self.assertEqual(len(saved['verification']['rounds']), 2)
+
+    def test_full_sweep_at_hardware_recovery_times_fits_the_time_limit(self):
+        def ready(cancel, poll=None, require_address=False):
+            if not self.adapter.lease:
+                return
+            good = self.adapter.index in self.adapter.good
+            # Measured on hardware: bad timings ~27 s (link/DHCP never recovers), good ~14 s.
+            end = self.clock.now + (12 if good else 27)
+            while self.clock.now < end:
+                cancel.wait(0.2)
+                if poll is not None:
+                    poll()
+            if not good:
+                raise cal.CandidateError('Gigabit link/address did not recover')
+
+        self.adapter.good = {27, 28}
+        started = self.clock.now
+        with mock.patch.object(self.adapter, 'wait_ready', side_effect=ready):
+            self.job().run()
+        self.assertEqual(self.store.load()['window'], [27, 28])
+        self.assertGreater(self.clock.now - started, 14 * 60)
+        self.assertLess(self.clock.now - started, cal.SHARE_MAX_JOB_SECONDS)
 
     def test_no_clean_timing_restores_original_without_saving(self):
         self.adapter.good = set()
