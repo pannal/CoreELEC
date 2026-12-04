@@ -150,56 +150,85 @@ struct phy_device;
 struct phy_driver { int (*config_init)(struct phy_device *); };
 struct phy_device { unsigned phy_id; struct phy_driver *drv; };
 struct mac_ops { void (*pmt)(void *,int); };
-struct hardware { struct mac_ops *mac; };
+struct dma_ops { void (*stop_tx)(void *); void (*stop_rx)(void *); };
+struct hardware { struct mac_ops *mac; struct dma_ops *dma; };
 struct platform { int (*calibration_init)(void *,struct phy_device *); void *bsp_priv; };
-struct net_device { bool up, attached; struct phy_device *phydev; };
+struct net_device { bool up, attached; int irq; struct phy_device *phydev; };
 struct stmmac_priv {
     struct device *device;
     struct hardware *hw;
     struct platform *plat;
     struct net_device *dev;
     struct phy_device *phydev;
-    int lock, irq_wake, stmmac_clk, pclk, mii, napi;
+    void *ioaddr;
+    int lock, irq_wake, stmmac_clk, pclk, mii, napi, txtimer, eee_ctrl_timer;
+    int wol_irq, lpi_irq, eee_enabled, tx_path_in_lpi_mode;
+    int oldlink, speed, oldduplex;
     int cur_rx, dirty_rx, dirty_tx, cur_tx, mss;
+    bool calibration_open;
 };
 static struct net_device ndev;
 static struct stmmac_priv priv;
-static int disabled = 1, doubled, mode, in_open, depth, closes;
+static struct phy_device phy;
+static int disabled, irq_held = 1, doubled, mode, in_open, depth, closes, opens;
 static int apply(void *unused, struct phy_device *phy) {
     return mode == 1 || (mode == 2 && in_open) ? -5 : 0;
 }
 static void pmt(void *h,int v) {}
+static void dma_stop(void *io) {}
 static void *dev_get_drvdata(struct device *d) { return &ndev; }
 static struct stmmac_priv *netdev_priv(struct net_device *d) { return &priv; }
 static bool netif_running(struct net_device *d) { return d->up; }
 static bool device_may_wakeup(struct device *d) { return true; }
 static void pinctrl_pm_select_default_state(struct device *d) {}
+static void pinctrl_pm_select_sleep_state(struct device *d) {}
 static void clk_enable(int c) {}
+static void clk_disable(int c) {}
 static void stmmac_mdio_reset(int m) {}
 static void stmmac_clear_descriptors(struct stmmac_priv *p) {}
 static void netdev_reset_queue(struct net_device *d) {}
 static void stmmac_hw_setup(struct net_device *d,bool v) {}
 static void stmmac_init_tx_coalesce(struct stmmac_priv *p) {}
 static void stmmac_set_rx_mode(struct net_device *d) {}
+static void stmmac_set_mac(void *io, bool on) {}
 static void netif_device_attach(struct net_device *d) { d->attached = true; }
+static void netif_device_detach(struct net_device *d) { d->attached = false; }
 static void netif_start_queue(struct net_device *d) {}
+static void netif_stop_queue(struct net_device *d) {}
+static void netif_carrier_off(struct net_device *d) {}
 static void phy_start(struct phy_device *p) {}
-static void napi_enable(int *n) { assert(disabled); disabled = 0; }
-static int stmmac_release(struct net_device *d) {
-    if (disabled) doubled++;
-    disabled = 1;
-    return 0;
+static void phy_stop(struct phy_device *p) { assert(p == &phy); }
+static void phy_disconnect(struct phy_device *p) { assert(p == &phy); }
+static void del_timer_sync(int *t) {}
+static void free_irq(int irq, struct net_device *d) {
+    if (irq != d->irq) return;
+    if (!irq_held) doubled++;
+    irq_held = 0;
 }
+static void free_dma_desc_resources(struct stmmac_priv *p) {}
+static void stmmac_release_ptp(struct stmmac_priv *p) {}
+static void napi_enable(int *n) { assert(disabled); disabled = 0; }
+static void napi_disable(int *n) { if (disabled) doubled++; disabled = 1; }
+/* Mirrors stmmac_open(): a failed open releases the PHY and IRQs it took. */
 static int stmmac_open(struct net_device *d) {
+    opens++;
+    priv.phydev = &phy;
     in_open = 1;
     int ret = priv.plat->calibration_init ?
         priv.plat->calibration_init(NULL, d->phydev) : 0;
     in_open = 0;
-    if (!ret) napi_enable(&priv.napi);
-    return ret;
+    if (ret) {
+        if (priv.plat->calibration_init) priv.phydev = NULL;
+        return ret;
+    }
+    irq_held = 1;
+    napi_enable(&priv.napi);
+    priv.calibration_open = true;
+    return 0;
 }
 static void rtnl_lock(void) { assert(depth++ == 0); }
 static void rtnl_unlock(void) { assert(--depth == 0); }
+static int stmmac_release(struct net_device *dev);
 static void dev_close(struct net_device *d) {
     closes++;
     if (d->up) { stmmac_release(d); d->up = false; }
@@ -216,25 +245,34 @@ RESUME_CASES = r'''
 int main(int argc,char **argv) {
     struct device device;
     struct phy_driver driver = { NULL };
-    struct phy_device phy = { 0x001cc916, &driver };
     struct mac_ops mac = { pmt };
-    struct hardware hw = { &mac };
+    struct dma_ops dma = { dma_stop, dma_stop };
+    struct hardware hw = { &mac, &dma };
     struct platform plat = { apply, NULL };
     assert(argc == 2);
     mode = !strcmp(argv[1], "early") ? 1 : !strcmp(argv[1], "open") ? 2 :
            !strcmp(argv[1], "unsupported") ? 3 : 0;
     if (mode == 3) plat.calibration_init = NULL;
-    ndev.up = true; ndev.phydev = &phy;
+    phy.phy_id = 0x001cc916; phy.drv = &driver;
+    ndev.up = true; ndev.phydev = &phy; ndev.irq = 40;
     priv.dev = &ndev; priv.device = &device; priv.hw = &hw;
-    priv.plat = &plat; priv.phydev = &phy;
+    priv.plat = &plat; priv.phydev = &phy; priv.wol_irq = 40;
+    priv.calibration_open = true;
+    assert(!stmmac_suspend(&device) && disabled);
     int ret = stmmac_resume(&device);
     if (mode == 1 || mode == 2) {
-        assert(ret == -5 && !ndev.up && disabled);
+        /* Failed quiet reopen: stays administratively up but stopped. */
+        assert(ret == -5 && ndev.up && !priv.calibration_open && !priv.phydev);
+        assert(disabled && !irq_held && !doubled && !closes);
+        assert(!stmmac_suspend(&device) && !stmmac_resume(&device));
+        assert(opens == 1 && !doubled);
         dev_close(&ndev);
-        assert(!doubled);
+        assert(!ndev.up && !doubled);
+        mode = 0;
+        assert(!dev_open(&ndev) && ndev.up && priv.calibration_open && !disabled);
     } else {
         assert(!ret && ndev.up && ndev.attached && !disabled && !doubled);
-        if (mode == 3) assert(!closes);
+        assert(!closes && priv.calibration_open && irq_held);
     }
     assert(depth == 0);
     return 0;
@@ -283,15 +321,19 @@ struct meson_dwmac {
     char *reg;
 };
 struct platform { void *bsp_priv; };
-struct stmmac_priv { struct platform *plat; struct phy_device *phydev; };
-struct net_device { struct stmmac_priv *priv; bool up; };
+struct stmmac_priv { struct platform *plat; struct phy_device *phydev; bool calibration_open; };
+struct net_device;
+struct net_device_ops { int (*ndo_open)(struct net_device *); };
+struct net_device { struct stmmac_priv *priv; bool up; const struct net_device_ops *netdev_ops; };
 struct device { struct net_device *ndev; };
 struct device_attribute { int unused; };
 static struct meson_dwmac dw;
 static struct platform plat = { &dw };
 static struct phy_device phy = { 0x001cc916, 7, 1, SPEED_1000 };
-static struct stmmac_priv priv = { &plat, &phy };
-static struct net_device ndev = { &priv, true };
+static struct stmmac_priv priv = { &plat, &phy, true };
+static int ndo_open(struct net_device *d);
+static const struct net_device_ops ops = { ndo_open };
+static struct net_device ndev = { &priv, true, &ops };
 static struct device device = { &ndev };
 static unsigned int external_invert_flag;
 static void *system_wq;
@@ -324,13 +366,19 @@ static struct net_device *to_net_dev(struct device *d) { return d->ndev; }
 static struct stmmac_priv *netdev_priv(struct net_device *d) { return d->priv; }
 static bool netif_running(struct net_device *d) { return d->up; }
 static void msleep(unsigned int ms) { sleeps++; }
-static int dev_open(struct net_device *d) {
-    assert(depth == 1);
+static int ndo_open(struct net_device *d) {
+    assert(depth == 1 && !d->priv->calibration_open);
     opens++;
     if (open_failures) { open_failures--; return -ENOMEM; }
-    d->up = true;
+    d->priv->calibration_open = true;
     dw.calibration_applied = true;
     return 0;
+}
+static int dev_open(struct net_device *d) {
+    if (d->up) return 0;
+    int ret = ndo_open(d);
+    if (!ret) d->up = true;
+    return ret;
 }
 static void mod_delayed_work(void *w, struct delayed_work *d, unsigned long delay) {
     if (d == &dw.calibration_timeout) timeout_arms++; else reopen_arms++;
@@ -391,17 +439,17 @@ int main(int argc, char **argv) {
         assert(!command("begin") && !command("set 4"));
         assert(command("accept") == -EINVAL && dw.calibration_lease);
     } else if (!strcmp(c, "reopen")) {
-        ndev.up = false; open_failures = 3;
+        priv.calibration_open = false; open_failures = 3;
         rtnl_lock();
         assert(meson_calibration_reopen(&dw) == -ENOMEM);
         rtnl_unlock();
         assert(opens == 3 && sleeps == 2 && dw.calibration_reopen_pending);
         assert(!dw.calibration_applied && dw.calibration_error == -ENOMEM && reopen_arms == 1);
-        assert(command("profile 7") == 0 && opens == 4 && ndev.up);
+        assert(command("profile 7") == 0 && opens == 4 && ndev.up && priv.calibration_open);
         assert(!dw.calibration_reopen_pending && dw.calibration_reopen_attempts == 0);
         assert(dw.calibration_index == 7 && dw.calibration_accepted == 7 && reopen_cancels);
     } else if (!strcmp(c, "retry")) {
-        ndev.up = false; open_failures = 1000;
+        priv.calibration_open = false; open_failures = 1000;
         rtnl_lock();
         meson_calibration_reopen(&dw);
         rtnl_unlock();
@@ -412,10 +460,19 @@ int main(int argc, char **argv) {
         assert(dw.calibration_index == 30);
         dw.calibration_suspending = true; open_failures = 0;
         meson_calibration_retry(&dw.calibration_reopen.work);
-        assert(!ndev.up && reopen_arms == 13);
+        assert(!priv.calibration_open && reopen_arms == 13);
         dw.calibration_suspending = false;
         meson_calibration_retry(&dw.calibration_reopen.work);
-        assert(ndev.up && !dw.calibration_reopen_pending && dw.calibration_index == 30);
+        assert(ndev.up && priv.calibration_open && !dw.calibration_reopen_pending);
+        assert(dw.calibration_index == 30);
+    } else if (!strcmp(c, "admindown")) {
+        priv.calibration_open = false; open_failures = 3;
+        rtnl_lock();
+        assert(meson_calibration_reopen(&dw) == -ENOMEM);
+        rtnl_unlock();
+        ndev.up = false;
+        meson_calibration_retry(&dw.calibration_reopen.work);
+        assert(opens == 3 && !dw.calibration_reopen_pending && !priv.calibration_open);
     } else {
         return 2;
     }
@@ -441,7 +498,9 @@ class DriverTests(unittest.TestCase):
             programs = {
                 'watchdog': WATCHDOG + function(meson, 'static void meson_calibration_expire(') +
                             function(meson, 'static ssize_t ce_calibration_store(') + WATCHDOG_CASES,
-                'resume': RESUME + function(main, 'int stmmac_resume(') + RESUME_CASES,
+                'resume': RESUME + ''.join(function(main, signature) for signature in (
+                    'static int stmmac_release(', 'int stmmac_suspend(', 'int stmmac_resume(')) +
+                    RESUME_CASES,
             }
             if 'static int meson_calibration_reopen(' in meson:
                 programs['switching'] = SWITCHING + ''.join(
@@ -497,11 +556,11 @@ class DriverTests(unittest.TestCase):
     def test_resume_apply_failure_does_not_double_disable_napi(self):
         self.check('resume', 'early')
 
-    def test_resume_reopen_failure_is_returned_and_interface_is_down(self):
+    def test_resume_reopen_failure_stays_up_and_later_close_or_suspend_is_safe(self):
         self.check('resume', 'open')
 
-    def test_successful_resume_balances_napi_and_admin_state(self):
-        self.check('resume', 'success', True)
+    def test_successful_resume_reopens_quietly_without_admin_bounce(self):
+        self.check('resume', 'success')
 
     def test_unsupported_resume_preserves_vendor_reopen_path(self):
         self.check('resume', 'unsupported', True)
@@ -524,6 +583,9 @@ class DriverTests(unittest.TestCase):
 
     def test_reopen_retry_is_bounded_waits_for_resume_and_restores_accepted(self):
         self.check('switching', 'retry')
+
+    def test_pending_reopen_is_dropped_when_interface_is_taken_down(self):
+        self.check('switching', 'admindown')
 
 if __name__ == '__main__':
     unittest.main()
