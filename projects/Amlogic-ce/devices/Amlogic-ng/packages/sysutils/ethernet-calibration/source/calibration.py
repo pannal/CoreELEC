@@ -1217,7 +1217,11 @@ class ShareJob(Job):
                     raise Cancelled('Calibration cancelled before saving')
                 self.adapter.write('accept')
 
-            self.store.save(profile, self.adapter.identity, accept)
+            if changed:
+                self.store.save(profile, self.adapter.identity, accept)
+            else:
+                # Same timing as the saved profile: keep both files byte-for-byte.
+                accept()
             accepted = True
             self.update({'phase': 'complete', 'kind': SHARE_KIND, 'index': chosen,
                          'window': window, 'changed': changed, 'receive_bps': rounds[-1]['bps'],

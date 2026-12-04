@@ -1803,13 +1803,16 @@ class ShareJobTests(unittest.TestCase):
     def test_clean_saved_timing_seeds_window_and_both_edges_are_confirmed(self):
         self.adapter.good = {29, 30}
         self.store.replace('active', profile(30))
+        self.store.replace('previous', profile(26))
+        before = self.store.snapshot()
         self.adapter.write('set 7')
         self.adapter.commands.clear()
         self.job().run()
         self.assertEqual(self.sets(), [30, 31, 29, 28, 30, 30])
-        saved = self.store.load()
-        self.assertEqual((saved['index'], saved['window']), (30, [29, 30]))
-        self.assertEqual(len(saved['verification']['rounds']), 2)
+        self.assertEqual(self.store.snapshot(), before)
+        self.assertEqual(self.adapter.index, 30)
+        self.assertFalse(self.adapter.lease)
+        self.assertEqual(self.updates[-1]['window'], [29, 30])
         self.assertFalse(self.updates[-1]['changed'])
 
     def test_search_from_broken_timing_stops_at_first_bounded_window(self):
