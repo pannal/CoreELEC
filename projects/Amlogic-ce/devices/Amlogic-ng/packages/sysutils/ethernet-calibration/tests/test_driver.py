@@ -142,7 +142,18 @@ RESUME = r'''
 #include <stdio.h>
 #include <string.h>
 #define CONFIG_AMLOGIC_ETH_PRIVE 1
+#define CONFIG_DEBUG_FS 1
 #define MAXIO_PHY_MAE0621A_ID 0x7b744411
+#define STMMAC_PCS_RGMII (1 << 0)
+#define STMMAC_PCS_SGMII (1 << 1)
+#define STMMAC_PCS_TBI (1 << 2)
+#define STMMAC_PCS_RTBI (1 << 3)
+#define STMMAC_ALIGN(x) (x)
+#define STMMAC_RX_COPYBREAK 256
+#define GFP_KERNEL 0
+#define IRQF_SHARED 0
+#define unlikely(x) (x)
+#define pr_err(...) ((void)0)
 #define spin_lock_irqsave(lock,flags) ((void)(flags = 0))
 #define spin_unlock_irqrestore(lock,flags) ((void)flags)
 struct device { int unused; };
@@ -151,9 +162,10 @@ struct phy_driver { int (*config_init)(struct phy_device *); };
 struct phy_device { unsigned phy_id; struct phy_driver *drv; };
 struct mac_ops { void (*pmt)(void *,int); };
 struct dma_ops { void (*stop_tx)(void *); void (*stop_rx)(void *); };
-struct hardware { struct mac_ops *mac; struct dma_ops *dma; };
+struct hardware { int pcs; struct mac_ops *mac; struct dma_ops *dma; };
 struct platform { int (*calibration_init)(void *,struct phy_device *); void *bsp_priv; };
-struct net_device { bool up, attached; int irq; struct phy_device *phydev; };
+struct net_device { bool up, attached; int irq; char name[16]; struct phy_device *phydev; };
+struct stmmac_extra_stats { int threshold; };
 struct stmmac_priv {
     struct device *device;
     struct hardware *hw;
@@ -161,21 +173,24 @@ struct stmmac_priv {
     struct net_device *dev;
     struct phy_device *phydev;
     void *ioaddr;
+    struct stmmac_extra_stats xstats;
     int lock, irq_wake, stmmac_clk, pclk, mii, napi, txtimer, eee_ctrl_timer;
     int wol_irq, lpi_irq, eee_enabled, tx_path_in_lpi_mode;
-    int oldlink, speed, oldduplex;
+    int oldlink, speed, oldduplex, dma_buf_sz, rx_copybreak;
     int cur_rx, dirty_rx, dirty_tx, cur_tx, mss;
     bool calibration_open;
 };
 static struct net_device ndev;
 static struct stmmac_priv priv;
 static struct phy_device phy;
-static int disabled, irq_held = 1, doubled, mode, in_open, depth, closes, opens;
-static int apply(void *unused, struct phy_device *phy) {
-    return mode == 1 || (mode == 2 && in_open) ? -5 : 0;
-}
+static int tc = 64, buf_sz = 1536;
+/* Hardware/resource state the real stmmac_open()/stmmac_release() must balance. */
+static int fail_at, disabled, doubled, depth, closes;
+static int irq_main, irq_wol, rings, dma_running, ptp_live, fs_live, timer_armed;
+static int queue_on, tx_synced, filters_valid, addr_locked;
+static int apply(void *unused, struct phy_device *phy) { return fail_at == 1 ? -5 : 0; }
 static void pmt(void *h,int v) {}
-static void dma_stop(void *io) {}
+static void dma_stop(void *io) { dma_running = 0; }
 static void *dev_get_drvdata(struct device *d) { return &ndev; }
 static struct stmmac_priv *netdev_priv(struct net_device *d) { return &priv; }
 static bool netif_running(struct net_device *d) { return d->up; }
@@ -187,51 +202,70 @@ static void clk_disable(int c) {}
 static void stmmac_mdio_reset(int m) {}
 static void stmmac_clear_descriptors(struct stmmac_priv *p) {}
 static void netdev_reset_queue(struct net_device *d) {}
-static void stmmac_hw_setup(struct net_device *d,bool v) {}
-static void stmmac_init_tx_coalesce(struct stmmac_priv *p) {}
-static void stmmac_set_rx_mode(struct net_device *d) {}
-static void stmmac_set_mac(void *io, bool on) {}
-static void netif_device_attach(struct net_device *d) { d->attached = true; }
-static void netif_device_detach(struct net_device *d) { d->attached = false; }
-static void netif_start_queue(struct net_device *d) {}
-static void netif_stop_queue(struct net_device *d) {}
-static void netif_carrier_off(struct net_device *d) {}
-static void phy_start(struct phy_device *p) {}
-static void phy_stop(struct phy_device *p) { assert(p == &phy); }
-static void phy_disconnect(struct phy_device *p) { assert(p == &phy); }
-static void del_timer_sync(int *t) {}
-static void free_irq(int irq, struct net_device *d) {
-    if (irq != d->irq) return;
-    if (!irq_held) doubled++;
-    irq_held = 0;
-}
-static void free_dma_desc_resources(struct stmmac_priv *p) {}
-static void stmmac_release_ptp(struct stmmac_priv *p) {}
-static void napi_enable(int *n) { assert(disabled); disabled = 0; }
-static void napi_disable(int *n) { if (disabled) doubled++; disabled = 1; }
-/* Mirrors stmmac_open(): a failed open releases the PHY and IRQs it took. */
-static int stmmac_open(struct net_device *d) {
-    opens++;
-    priv.phydev = &phy;
-    in_open = 1;
-    int ret = priv.plat->calibration_init ?
-        priv.plat->calibration_init(NULL, d->phydev) : 0;
-    in_open = 0;
-    if (ret) {
-        if (priv.plat->calibration_init) priv.phydev = NULL;
-        return ret;
-    }
-    irq_held = 1;
-    napi_enable(&priv.napi);
-    priv.calibration_open = true;
+static int stmmac_init_phy(struct net_device *d) { priv.phydev = d->phydev = &phy; return 0; }
+static int alloc_dma_desc_resources(struct stmmac_priv *p) {
+    if (fail_at == 2) return -12;
+    rings = 1;
     return 0;
 }
+static int init_dma_desc_rings(struct net_device *d, int flags) { return 0; }
+/* Like the real one: resets the MAC (dropping RX filters) and starts DMA. */
+static int stmmac_hw_setup(struct net_device *d, bool init_ptp) {
+    dma_running = fs_live = 1;
+    if (init_ptp) ptp_live = 1;
+    filters_valid = 0;
+    return 0;
+}
+static void stmmac_init_tx_coalesce(struct stmmac_priv *p) { timer_armed = 1; }
+static void stmmac_set_rx_mode(struct net_device *d) { filters_valid = 1; }
+static void netif_addr_lock_bh(struct net_device *d) { assert(!addr_locked++); }
+static void netif_addr_unlock_bh(struct net_device *d) { assert(addr_locked-- == 1); }
+static void stmmac_set_mac(void *io, bool on) {}
+static void stmmac_exit_fs(struct net_device *d) { fs_live = 0; }
+static void stmmac_release_ptp(struct stmmac_priv *p) { ptp_live = 0; }
+static void netif_device_attach(struct net_device *d) { d->attached = true; }
+static void netif_device_detach(struct net_device *d) { d->attached = false; }
+static void netif_start_queue(struct net_device *d) { queue_on = 1; tx_synced = 0; }
+static void netif_stop_queue(struct net_device *d) { queue_on = 0; }
+/* Unlike netif_stop_queue(), waits for a transmit already in progress. */
+static void netif_tx_disable(struct net_device *d) { queue_on = 0; tx_synced = 1; }
+static void netif_carrier_off(struct net_device *d) {}
+static void phy_start(struct phy_device *p) { assert(p == &phy); }
+static void phy_stop(struct phy_device *p) { assert(p == &phy); }
+static void phy_disconnect(struct phy_device *p) { assert(p == &phy); ndev.phydev = NULL; }
+static void del_timer_sync(int *t) { if (t == &priv.txtimer) timer_armed = 0; }
+static int stmmac_interrupt(int irq, void *d) { return 0; }
+static int request_irq(int irq, int (*handler)(int, void *), int flags,
+                       const char *name, struct net_device *d) {
+    if (irq == d->irq) {
+        if (fail_at == 3) return -16;
+        irq_main = 1;
+    } else if (irq == priv.wol_irq) {
+        if (fail_at == 4) return -16;
+        irq_wol = 1;
+    }
+    return 0;
+}
+static void free_irq(int irq, struct net_device *d) {
+    int *held = irq == d->irq ? &irq_main : irq == priv.wol_irq ? &irq_wol : NULL;
+    if (!held) return;
+    if (!*held) doubled++;
+    *held = 0;
+}
+static void free_dma_desc_resources(struct stmmac_priv *p) {
+    /* RTNL does not serialize transmit: rings may only go once TX is drained. */
+    if (p->plat->calibration_init) assert(tx_synced && !queue_on);
+    rings = 0;
+}
+static void napi_enable(int *n) { assert(disabled); disabled = 0; }
+static void napi_disable(int *n) { if (disabled) doubled++; disabled = 1; }
 static void rtnl_lock(void) { assert(depth++ == 0); }
 static void rtnl_unlock(void) { assert(--depth == 0); }
+static int stmmac_open(struct net_device *dev);
 static int stmmac_release(struct net_device *dev);
 static void dev_close(struct net_device *d) {
     closes++;
-    if (d->up) { stmmac_release(d); d->up = false; }
+    if (d->up) { queue_on = 0; tx_synced = 1; stmmac_release(d); d->up = false; }
 }
 static int dev_open(struct net_device *d) {
     if (d->up) return 0;
@@ -247,34 +281,43 @@ int main(int argc,char **argv) {
     struct phy_driver driver = { NULL };
     struct mac_ops mac = { pmt };
     struct dma_ops dma = { dma_stop, dma_stop };
-    struct hardware hw = { &mac, &dma };
+    struct hardware hw = { 0, &mac, &dma };
     struct platform plat = { apply, NULL };
+    const char *c = argv[1];
     assert(argc == 2);
-    mode = !strcmp(argv[1], "early") ? 1 : !strcmp(argv[1], "open") ? 2 :
-           !strcmp(argv[1], "unsupported") ? 3 : 0;
-    if (mode == 3) plat.calibration_init = NULL;
+    fail_at = !strcmp(c, "early") ? 1 : !strcmp(c, "alloc") ? 2 :
+              !strcmp(c, "irq") ? 3 : !strcmp(c, "wol") ? 4 : 0;
+    if (!strcmp(c, "unsupported")) plat.calibration_init = NULL;
     phy.phy_id = 0x001cc916; phy.drv = &driver;
     ndev.up = true; ndev.phydev = &phy; ndev.irq = 40;
     priv.dev = &ndev; priv.device = &device; priv.hw = &hw;
-    priv.plat = &plat; priv.phydev = &phy; priv.wol_irq = 40;
+    priv.plat = &plat; priv.phydev = &phy;
+    priv.wol_irq = fail_at == 4 ? 41 : 40;
+    /* Running before suspend. */
     priv.calibration_open = true;
-    assert(!stmmac_suspend(&device) && disabled);
+    irq_main = rings = dma_running = ptp_live = fs_live = timer_armed = 1;
+    irq_wol = priv.wol_irq != ndev.irq;
+    queue_on = filters_valid = 1;
+    assert(!stmmac_suspend(&device) && disabled && !dma_running && !timer_armed);
     int ret = stmmac_resume(&device);
-    if (mode == 1 || mode == 2) {
-        /* Failed quiet reopen: stays administratively up but stopped. */
-        assert(ret == -5 && ndev.up && !priv.calibration_open && !priv.phydev);
-        assert(disabled && !irq_held && !doubled && !closes);
-        assert(!stmmac_suspend(&device) && !stmmac_resume(&device));
-        assert(opens == 1 && !doubled);
+    if (fail_at) {
+        /* Failed quiet reopen: stays administratively up, everything released. */
+        assert(ret < 0 && ndev.up && !priv.calibration_open && !priv.phydev);
+        assert(disabled && !irq_main && !irq_wol && !doubled && !closes);
+        assert(!rings && !dma_running && !timer_armed && !queue_on);
+        assert(!ptp_live && !fs_live);
+        assert(!stmmac_suspend(&device) && !stmmac_resume(&device) && !doubled);
         dev_close(&ndev);
         assert(!ndev.up && !doubled);
-        mode = 0;
+        fail_at = 0;
         assert(!dev_open(&ndev) && ndev.up && priv.calibration_open && !disabled);
+        assert(rings && irq_main && dma_running && timer_armed && queue_on && filters_valid);
     } else {
-        assert(!ret && ndev.up && ndev.attached && !disabled && !doubled);
-        assert(!closes && priv.calibration_open && irq_held);
+        assert(!ret && ndev.up && ndev.attached && !disabled && !doubled && !closes);
+        assert(priv.calibration_open && irq_main && rings && dma_running && queue_on);
+        if (plat.calibration_init) assert(filters_valid && ptp_live && fs_live);
     }
-    assert(depth == 0);
+    assert(depth == 0 && !addr_locked);
     return 0;
 }
 '''
@@ -295,6 +338,7 @@ SWITCHING = r'''
 #define EBUSY 16
 #define ENOMEM 12
 #define ENODEV 19
+#define EIO 5
 #define EOPNOTSUPP 95
 #define SPEED_1000 1000
 #define BIT(n) (1U << (n))
@@ -303,6 +347,10 @@ SWITCHING = r'''
 #define to_delayed_work(p) container_of(p,struct delayed_work,work)
 #define dev_warn(d,...) ((void)0)
 #define dev_err(d,...) (errors++)
+#define pr_info(...) ((void)0)
+#define PAGE_SIZE 4096
+#define scnprintf snprintf
+#define IS_ERR_OR_NULL(p) (!(p))
 typedef unsigned int u32;
 struct work_struct { int unused; };
 struct delayed_work { struct work_struct work; };
@@ -312,11 +360,14 @@ struct meson_dwmac {
     struct net_device *calibration_dev;
     struct delayed_work calibration_timeout, calibration_reopen;
     bool calibration_lease, calibration_applied, calibration_suspending;
-    bool calibration_reopen_pending;
+    bool calibration_reopen_pending, calibration_supported;
     int calibration_reopen_attempts;
     unsigned long calibration_expires;
     int calibration_error, calibration_index, calibration_accepted, calibration_interface;
+    int calibration_rejected;
+    bool calibration_reopening;
     u32 calibration_default_mc, calibration_default_delay, calibration_generation;
+    u32 calibration_default_index;
     void *dev;
     char *reg;
 };
@@ -339,6 +390,7 @@ static unsigned int external_invert_flag;
 static void *system_wq;
 static unsigned long jiffies = 1000;
 static u32 regs[2], page, rx_delay, tx_delay;
+static int mdio_error;
 static int depth, opens, open_failures, writes, errors, sleeps;
 static int timeout_arms, timeout_cancels, reopen_arms, reopen_cancels;
 static void rtnl_lock(void) { assert(depth++ == 0); }
@@ -348,7 +400,7 @@ static void mutex_unlock(struct mutex *m) { assert(m->held-- == 1); }
 static int phy_read(struct phy_device *p, int reg) {
     assert(p->lock.held);
     if (reg == 0x1f) return page;
-    if (page == 0xd08 && reg == 0x15) return rx_delay;
+    if (page == 0xd08 && reg == 0x15) return mdio_error ? mdio_error : (int)rx_delay;
     if (page == 0xd08 && reg == 0x11) return tx_delay;
     return 0;
 }
@@ -366,11 +418,42 @@ static struct net_device *to_net_dev(struct device *d) { return d->ndev; }
 static struct stmmac_priv *netdev_priv(struct net_device *d) { return d->priv; }
 static bool netif_running(struct net_device *d) { return d->up; }
 static void msleep(unsigned int ms) { sleeps++; }
+struct pinctrl; struct pinctrl_state;
+static struct pinctrl *devm_pinctrl_get(struct device *d) { return NULL; }
+static struct pinctrl_state *pinctrl_lookup_state(struct pinctrl *p, const char *n) { return NULL; }
+static int pinctrl_select_state(struct pinctrl *p, struct pinctrl_state *s) { return 0; }
+static void devm_pinctrl_put(struct pinctrl *p) {}
+static void *ee_reset_base, *ppdev, *phy_analog_config_addr;
+static unsigned int support_mac_wol, rst_mask, enet_type, is_internal_phy;
+static u32 mc_val, cali_val;
+static char *REG_ETH_reg0_addr;
+static int dwmac_meson_recover_analog(struct device *d) { return 0; }
+static int dwmac_meson_cfg_pll(void *a, void *p) { return 0; }
+static int dwmac_meson_cfg_analog(void *a, void *p) { return 0; }
+static int dwmac_meson_cfg_ctrl(void *a, void *p) { return 0; }
+static int ndo_open(struct net_device *d);
+static bool resume_reopens;
+/* Like stmmac_resume(): reopen the running interface under RTNL. */
+static int stmmac_pltfr_resume(struct device *d) {
+    if (!resume_reopens) return 0;
+    rtnl_lock();
+    d->ndev->priv->calibration_open = false;
+    ndo_open(d->ndev);
+    rtnl_unlock();
+    return 0;
+}
+static struct net_device *dev_get_drvdata(struct device *d) { return d->ndev; }
+static int (*open_hook)(void *, struct phy_device *);
 static int ndo_open(struct net_device *d) {
     assert(depth == 1 && !d->priv->calibration_open);
     opens++;
     if (open_failures) { open_failures--; return -ENOMEM; }
     d->priv->calibration_open = true;
+    if (open_hook) {
+        int ret = open_hook(&dw, d->priv->phydev);
+        if (ret) d->priv->calibration_open = false;
+        return ret;
+    }
     dw.calibration_applied = true;
     return 0;
 }
@@ -406,8 +489,151 @@ int main(int argc, char **argv) {
     dw.calibration_dev = &ndev; dw.reg = bank; dw.calibration_interface = 7;
     dw.calibration_default_mc = 0x1621; dw.calibration_default_delay = 0;
     dw.calibration_index = dw.calibration_accepted = 30;
+    dw.calibration_rejected = -1;
     dw.calibration_applied = true;
-    if (!strcmp(c, "inplace")) {
+    if (!strcmp(c, "firstopen")) {
+        char buf[PAGE_SIZE];
+        /* Boot stages the saved timing while down; the PHY then adds its own delay. */
+        ndev.up = false; priv.calibration_open = false; dw.calibration_supported = true;
+        assert(!command("profile 30") && dw.calibration_accepted == 30);
+        rx_delay = BIT(3); open_hook = meson_calibration_init;
+        regs[0] = 0x1629; regs[1] = 14 << 16;
+        rtnl_lock();
+        assert(!dev_open(&ndev));
+        rtnl_unlock();
+        assert(ndev.up && priv.calibration_open && opens == 1);
+        assert(dw.calibration_index == -1 && dw.calibration_accepted == -1);
+        assert(dw.calibration_rejected == 30 && dw.calibration_error == -EOPNOTSUPP);
+        assert(!dw.calibration_applied && regs[0] == 0x1621 && regs[1] == 0);
+        ce_calibration_show(&device, NULL, buf);
+        assert(strstr(buf, "\"index\":-1") && strstr(buf, "\"rejected\":30"));
+        /* Later opens keep vendor timing and still explain the rejection. */
+        ndev.up = false; priv.calibration_open = false;
+        rtnl_lock();
+        assert(!dev_open(&ndev));
+        rtnl_unlock();
+        assert(ndev.up && opens == 2 && dw.calibration_index == -1);
+        assert(dw.calibration_rejected == 30 && regs[0] == 0x1621 && regs[1] == 0);
+        /* The vendor timing needs no check, so it is not reported as a failure. */
+        assert(!dw.calibration_error && dw.calibration_applied);
+        assert(command("profile 30") == -EOPNOTSUPP && dw.calibration_rejected == 30);
+        rx_delay = 0;
+        assert(!command("profile 30") && dw.calibration_index == 30);
+        assert(dw.calibration_rejected == -1 && !dw.calibration_error && regs[1] == 14 << 16);
+        ndev.up = false; priv.calibration_open = false;
+        rtnl_lock();
+        assert(!dev_open(&ndev));
+        rtnl_unlock();
+        assert(dw.calibration_index == 30 && dw.calibration_applied && regs[0] == 0x1629);
+    } else if (!strcmp(c, "mdio")) {
+        /* A transient MDIO error is not a PHY delay: keep the accepted timing. */
+        ndev.up = false; priv.calibration_open = false; dw.calibration_supported = true;
+        open_hook = meson_calibration_init; mdio_error = -EIO;
+        rtnl_lock();
+        assert(!dev_open(&ndev));
+        rtnl_unlock();
+        assert(ndev.up && dw.calibration_index == -1 && dw.calibration_accepted == 30);
+        assert(dw.calibration_rejected == -1 && dw.calibration_error == -EIO);
+        assert(!dw.calibration_applied && regs[0] == 0x1621 && regs[1] == 0);
+        /* During a quiet reopen the error fails the open so the retry keeps the timing. */
+        dw.calibration_index = 30; priv.calibration_open = false;
+        rtnl_lock();
+        assert(meson_calibration_reopen(&dw) == -EIO);
+        rtnl_unlock();
+        assert(dw.calibration_reopen_pending && !dw.calibration_reopening);
+        assert(dw.calibration_index == 30 && dw.calibration_accepted == 30);
+        assert(dw.calibration_rejected == -1);
+        mdio_error = 0;
+        rtnl_lock();
+        assert(!meson_calibration_reopen(&dw));
+        rtnl_unlock();
+        assert(priv.calibration_open && dw.calibration_index == 30 && dw.calibration_applied);
+        assert(!dw.calibration_reopen_pending && regs[0] == 0x1629 && regs[1] == 14 << 16);
+    } else if (!strcmp(c, "resumemdio")) {
+        /* The first reopen inside stmmac_resume() must also keep the timing. */
+        dw.calibration_supported = true; dw.calibration_suspending = true;
+        open_hook = meson_calibration_init; mdio_error = -EIO; resume_reopens = true;
+        assert(meson6_dwmac_resume(&device) == -EIO);
+        assert(!dw.calibration_reopening && !priv.calibration_open && dw.calibration_reopen_pending);
+        assert(opens == 1 + CALIBRATION_REOPEN_TRIES && dw.calibration_rejected == -1);
+        assert(dw.calibration_index == 30 && dw.calibration_accepted == 30);
+        mdio_error = 0;
+        meson_calibration_retry(&dw.calibration_reopen.work);
+        assert(priv.calibration_open && dw.calibration_index == 30 && dw.calibration_applied);
+        assert(!dw.calibration_reopen_pending && regs[0] == 0x1629 && regs[1] == 14 << 16);
+    } else if (!strcmp(c, "stalecount")) {
+        /* Exhausted allocation retries, then a normal down/up, then resume with one MDIO error. */
+        dw.calibration_supported = true; priv.calibration_open = false; open_failures = 1000;
+        rtnl_lock();
+        meson_calibration_reopen(&dw);
+        rtnl_unlock();
+        for (int i = 0; i < CALIBRATION_REOPEN_RETRIES; i++)
+            meson_calibration_retry(&dw.calibration_reopen.work);
+        assert(dw.calibration_reopen_attempts > CALIBRATION_REOPEN_RETRIES);
+        open_failures = 0; open_hook = meson_calibration_init;
+        ndev.up = false; priv.calibration_open = false;
+        rtnl_lock();
+        assert(!dev_open(&ndev));
+        rtnl_unlock();
+        assert(priv.calibration_open && dw.calibration_reopen_attempts == 0);
+        mdio_error = -EIO; resume_reopens = true; dw.calibration_suspending = true;
+        assert(meson6_dwmac_resume(&device) == -EIO);
+        assert(dw.calibration_index == 30 && dw.calibration_reopen_pending);
+        mdio_error = 0;
+        meson_calibration_retry(&dw.calibration_reopen.work);
+        assert(priv.calibration_open && dw.calibration_index == 30 && dw.calibration_applied);
+    } else if (!strcmp(c, "resumebudget")) {
+        /* Still stopped at suspend after the fast retries: resume gets a fresh budget. */
+        dw.calibration_supported = true; priv.calibration_open = false; open_failures = 1000;
+        rtnl_lock();
+        meson_calibration_reopen(&dw);
+        rtnl_unlock();
+        for (int i = 0; i < CALIBRATION_REOPEN_RETRIES; i++)
+            meson_calibration_retry(&dw.calibration_reopen.work);
+        assert(dw.calibration_reopen_attempts > CALIBRATION_REOPEN_RETRIES);
+        open_failures = 0; open_hook = meson_calibration_init; mdio_error = -EIO;
+        dw.calibration_suspending = true;
+        assert(meson6_dwmac_resume(&device) == -EIO);
+        assert(!priv.calibration_open && dw.calibration_index == 30 && dw.calibration_reopen_pending);
+        mdio_error = 0;
+        meson_calibration_retry(&dw.calibration_reopen.work);
+        assert(priv.calibration_open && dw.calibration_index == 30 && dw.calibration_applied);
+    } else if (!strcmp(c, "mdiofallback")) {
+        /* A PHY error that never clears opens with the vendor timing after the fast retries. */
+        dw.calibration_supported = true; priv.calibration_open = false;
+        open_hook = meson_calibration_init; mdio_error = -EIO;
+        rtnl_lock();
+        assert(meson_calibration_reopen(&dw) == -EIO);
+        rtnl_unlock();
+        for (int i = 0; i < CALIBRATION_REOPEN_RETRIES && !priv.calibration_open; i++)
+            meson_calibration_retry(&dw.calibration_reopen.work);
+        assert(priv.calibration_open && !dw.calibration_reopen_pending);
+        assert(dw.calibration_index == -1 && dw.calibration_accepted == 30);
+        assert(dw.calibration_rejected == -1 && dw.calibration_error == -EIO);
+    } else if (!strcmp(c, "pendingrefused")) {
+        /* A quiet reopen pending when the PHY starts refusing reports failure, not success. */
+        priv.calibration_open = false; open_failures = 3; dw.calibration_supported = true;
+        rtnl_lock();
+        assert(meson_calibration_reopen(&dw) == -ENOMEM);
+        rtnl_unlock();
+        rx_delay = BIT(3); open_hook = meson_calibration_init;
+        assert(command("profile 5") == -EOPNOTSUPP && ndev.up && priv.calibration_open);
+        assert(dw.calibration_index == -1 && dw.calibration_rejected == 5);
+        assert(dw.calibration_accepted == 30 && !dw.calibration_reopen_pending);
+    } else if (!strcmp(c, "pendingfail")) {
+        /* A profile refused because the reopen still fails must not stay staged. */
+        priv.calibration_open = false; open_failures = 6; dw.calibration_supported = true;
+        rtnl_lock();
+        assert(meson_calibration_reopen(&dw) == -ENOMEM);
+        rtnl_unlock();
+        assert(command("profile 5") == -ENOMEM && dw.calibration_reopen_pending);
+        assert(dw.calibration_index == 30 && dw.calibration_accepted == 30);
+        ndev.up = false; priv.calibration_open = false; open_hook = meson_calibration_init;
+        rtnl_lock();
+        assert(!dev_open(&ndev));
+        rtnl_unlock();
+        assert(dw.calibration_index == 30 && dw.calibration_applied && regs[1] == 14 << 16);
+    } else if (!strcmp(c, "inplace")) {
         assert(!command("begin") && !command("set 5"));
         assert(regs[0] == 0x1621 && regs[1] == 5 << 16 && dw.calibration_generation == 1);
         assert(!command("set 20") && regs[0] == 0x1629 && regs[1] == 4 << 16);
@@ -456,11 +682,12 @@ int main(int argc, char **argv) {
         dw.calibration_index = 12;
         for (int i = 0; i < 20; i++)
             meson_calibration_retry(&dw.calibration_reopen.work);
-        assert(reopen_arms == 12 && errors > 0 && dw.calibration_reopen_pending);
+        /* 12 retries every 5 s, then it keeps retrying slowly; reported once. */
+        assert(reopen_arms == 21 && errors == 1 && dw.calibration_reopen_pending);
         assert(dw.calibration_index == 30);
         dw.calibration_suspending = true; open_failures = 0;
         meson_calibration_retry(&dw.calibration_reopen.work);
-        assert(!priv.calibration_open && reopen_arms == 13);
+        assert(!priv.calibration_open && reopen_arms == 22);
         dw.calibration_suspending = false;
         meson_calibration_retry(&dw.calibration_reopen.work);
         assert(ndev.up && priv.calibration_open && !dw.calibration_reopen_pending);
@@ -473,10 +700,195 @@ int main(int argc, char **argv) {
         ndev.up = false;
         meson_calibration_retry(&dw.calibration_reopen.work);
         assert(opens == 3 && !dw.calibration_reopen_pending && !priv.calibration_open);
+    } else if (!strcmp(c, "stale")) {
+        priv.calibration_open = false; open_failures = 3;
+        rtnl_lock();
+        assert(meson_calibration_reopen(&dw) == -ENOMEM);
+        rtnl_unlock();
+        /* Down/up before the retry: a normal open reapplies index 30. */
+        priv.calibration_open = true; dw.calibration_applied = true;
+        u32 generation = dw.calibration_generation;
+        assert(!command("profile 5") && opens == 3);
+        assert(writes && regs[1] == 5 << 16 && dw.calibration_generation == generation + 1);
+        assert(dw.calibration_accepted == 5 && !dw.calibration_reopen_pending && reopen_cancels);
+    } else if (!strcmp(c, "show")) {
+        char buf[PAGE_SIZE];
+        priv.calibration_open = false; dw.calibration_reopen_pending = true;
+        ce_calibration_show(&device, NULL, buf);
+        assert(strstr(buf, "\"running\":false") && strstr(buf, "\"reopen_pending\":true"));
+        priv.calibration_open = true;
+        ce_calibration_show(&device, NULL, buf);
+        assert(strstr(buf, "\"running\":true") && strstr(buf, "\"reopen_pending\":false"));
+        ndev.up = false;
+        ce_calibration_show(&device, NULL, buf);
+        assert(strstr(buf, "\"running\":false") && strstr(buf, "\"reopen_pending\":false"));
+    } else if (!strcmp(c, "pmresume")) {
+        dw.calibration_supported = true;
+        priv.calibration_open = false; dw.calibration_suspending = true;
+        assert(!meson6_dwmac_resume(&device) && opens == 1 && priv.calibration_open);
+        assert(!dw.calibration_suspending);
+        assert(!meson6_dwmac_resume(&device) && opens == 1);
+        priv.calibration_open = false; ndev.up = false;
+        assert(!meson6_dwmac_resume(&device) && opens == 1);
     } else {
         return 2;
     }
     assert(depth == 0 && !phy.lock.held);
+    return 0;
+}
+'''
+
+
+ETHTOOL = r'''
+#define CONFIG_AMLOGIC_ETH_PRIVE 1
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#define ENODEV 19
+#define EINVAL 22
+#define EBUSY 16
+#define EOPNOTSUPP 95
+#define STMMAC_PCS_RGMII (1 << 0)
+#define STMMAC_PCS_SGMII (1 << 1)
+#define STMMAC_PCS_PAUSE 1
+#define STMMAC_PCS_ASYM_PAUSE 2
+#define SUPPORTED_Pause (1 << 13)
+#define SUPPORTED_Asym_Pause (1 << 14)
+#define SUPPORTED_Autoneg (1 << 6)
+#define SUPPORTED_10baseT_Half 1
+#define SUPPORTED_10baseT_Full 2
+#define SUPPORTED_100baseT_Half 4
+#define SUPPORTED_100baseT_Full 8
+#define SUPPORTED_1000baseT_Half 16
+#define SUPPORTED_1000baseT_Full 32
+#define ADVERTISED_10baseT_Half 1
+#define ADVERTISED_10baseT_Full 2
+#define ADVERTISED_100baseT_Half 4
+#define ADVERTISED_100baseT_Full 8
+#define ADVERTISED_1000baseT_Half 16
+#define ADVERTISED_1000baseT_Full 32
+#define ADVERTISED_Autoneg (1 << 6)
+#define ADVERTISED_Pause (1 << 13)
+#define ADVERTISED_Asym_Pause (1 << 14)
+#define AUTONEG_ENABLE 1
+#define SPEED_UNKNOWN -1
+#define DUPLEX_UNKNOWN 0xff
+#define PORT_OTHER 0xff
+#define XCVR_INTERNAL 0
+#define FLOW_OFF 0
+#define FLOW_RX 1
+#define FLOW_TX 2
+#define DWMAC_CORE_3_50 0x35
+#define STMMAC_STATS_LEN 1
+#define STMMAC_MMC_STATS_LEN 0
+#define pr_err(...) ((void)0)
+#define spin_lock(l) ((void)0)
+#define spin_unlock(l) ((void)0)
+#define ethtool_cmd_speed_set(c, s) ((c)->speed = (s))
+typedef unsigned int u32;
+typedef unsigned long long u64;
+struct ethtool_cmd { u32 supported, advertising, lp_advertising, autoneg, duplex, port, transceiver; int speed; };
+struct ethtool_pauseparam { u32 autoneg, rx_pause, tx_pause; };
+struct ethtool_eee { u32 eee_enabled, eee_active, tx_lpi_timer; };
+struct ethtool_stats { int unused; };
+struct rgmii_adv { unsigned int pause, duplex, lp_pause, lp_duplex; };
+struct phy_device { u32 supported; int autoneg, duplex; };
+struct mac_ops {
+    void (*pcs_get_adv_lp)(void *, struct rgmii_adv *);
+    void (*pcs_ctrl_ane)(void *, int, int, int);
+    void (*flow_ctrl)(void *, int, u32, u32);
+    void (*debug)(void *, void *);
+};
+struct dma_ops { void (*dma_diagnostic_fr)(void *, void *, void *); };
+struct mac_device_info { int pcs, ps; const struct mac_ops *mac; const struct dma_ops *dma; };
+struct stmmac_priv {
+    struct mac_device_info *hw; struct phy_device *phydev; void *ioaddr, *mmcaddr;
+    int lock, flow_ctrl, pause, eee_enabled, eee_active, synopsys_id;
+    u32 tx_lpi_timer;
+    struct { int eee, rmon; } dma_cap;
+    struct { u32 pcs_link, pcs_duplex, pcs_speed, phy_eee_wakeup_error_n; } xstats;
+    int mmc;
+    struct { int (*calibration_init)(void *, struct phy_device *); } *plat;
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+    bool calibration_open;
+#endif
+};
+#ifdef CONFIG_AMLOGIC_ETH_PRIVE
+#define SET_CALIBRATION_OPEN(v) (priv.calibration_open = (v))
+#else
+#define SET_CALIBRATION_OPEN(v) ((void)0)
+#endif
+struct net_device { struct stmmac_priv *priv; struct phy_device *phydev; bool up; const char *name; int stats; };
+static struct { int stat_offset, sizeof_stat; } stmmac_gstrings_stats[1] = {
+    { offsetof(struct stmmac_priv, tx_lpi_timer), sizeof(u32) } };
+static struct { int stat_offset, sizeof_stat; } stmmac_mmc[1];
+static void flow_ctrl(void *hw, int duplex, u32 fc, u32 pause) {}
+static const struct mac_ops mac_ops = { NULL, NULL, flow_ctrl, NULL };
+static const struct dma_ops dma_ops = { NULL };
+static struct mac_device_info hw = { 0, 0, &mac_ops, &dma_ops };
+static struct phy_device phy = { SUPPORTED_Pause | SUPPORTED_Asym_Pause, 1, 1 };
+static int calibration_init(void *p, struct phy_device *d) { return 0; }
+static struct { int (*calibration_init)(void *, struct phy_device *); } plat = { calibration_init };
+static struct stmmac_priv priv = { &hw, &phy };
+static struct net_device ndev = { &priv, &phy, true, "eth0" };
+static int phy_calls;
+static struct stmmac_priv *netdev_priv(struct net_device *d) { return d->priv; }
+static bool netif_running(struct net_device *d) { return d->up; }
+static void dwmac_mmc_read(void *a, int *m) {}
+static int phy_ethtool_gset(struct phy_device *p, struct ethtool_cmd *c) { assert(p); phy_calls++; return 0; }
+static int phy_ethtool_sset(struct phy_device *p, struct ethtool_cmd *c) { assert(p); phy_calls++; return 0; }
+static int phy_start_aneg(struct phy_device *p) { assert(p); phy_calls++; return 0; }
+static int phy_get_eee_err(struct phy_device *p) { assert(p); phy_calls++; return 0; }
+static int phy_ethtool_get_eee(struct phy_device *p, struct ethtool_eee *e) { assert(p); phy_calls++; return 0; }
+static int phy_ethtool_set_eee(struct phy_device *p, struct ethtool_eee *e) { assert(p); phy_calls++; return 0; }
+static void stmmac_disable_eee_mode(struct stmmac_priv *p) {}
+'''
+
+ETHTOOL_CASES = r'''
+int main(int argc, char **argv) {
+    struct ethtool_cmd cmd = {0};
+    struct ethtool_pauseparam pause = {0};
+    struct ethtool_eee eee = {1};
+    u64 data[4];
+    assert(argc == 2);
+    priv.dma_cap.eee = 1; priv.eee_enabled = 1;
+    priv.plat = (void *)&plat; SET_CALIBRATION_OPEN(true);
+    if (!strcmp(argv[1], "nophy")) {
+        assert(!stmmac_check_if_running(&ndev));
+        SET_CALIBRATION_OPEN(false);
+        assert(stmmac_check_if_running(&ndev) == -EBUSY);
+        /* A failed quiet reopen: running, so ethtool .begin allows the call, but no PHY. */
+        priv.phydev = NULL; ndev.phydev = NULL;
+        assert(stmmac_ethtool_getsettings(&ndev, &cmd) == -ENODEV);
+        assert(stmmac_ethtool_setsettings(&ndev, &cmd) == -ENODEV);
+        stmmac_get_pauseparam(&ndev, &pause);
+        assert(!pause.rx_pause && !pause.tx_pause);
+        pause.rx_pause = 1;
+        assert(stmmac_set_pauseparam(&ndev, &pause) == -ENODEV && priv.flow_ctrl == FLOW_OFF);
+        stmmac_get_ethtool_stats(&ndev, NULL, data);
+        assert(stmmac_ethtool_op_get_eee(&ndev, &eee) == -ENODEV);
+        assert(stmmac_ethtool_op_set_eee(&ndev, &eee) == -ENODEV);
+        assert(!phy_calls);
+    } else if (!strcmp(argv[1], "phy")) {
+        assert(!stmmac_ethtool_getsettings(&ndev, &cmd) && !stmmac_ethtool_setsettings(&ndev, &cmd));
+        priv.flow_ctrl = FLOW_RX | FLOW_TX;
+        stmmac_get_pauseparam(&ndev, &pause);
+        assert(pause.autoneg == 1 && pause.rx_pause && pause.tx_pause);
+        assert(!stmmac_set_pauseparam(&ndev, &pause));
+        stmmac_get_ethtool_stats(&ndev, NULL, data);
+        assert(!stmmac_ethtool_op_get_eee(&ndev, &eee) && !stmmac_ethtool_op_set_eee(&ndev, &eee));
+        assert(phy_calls == 6);
+    } else if (!strcmp(argv[1], "noprive")) {
+        /* Built without CONFIG_AMLOGIC_ETH_PRIVE: only the upstream running check applies. */
+        SET_CALIBRATION_OPEN(false);
+        assert(!stmmac_check_if_running(&ndev));
+        ndev.up = false;
+        assert(stmmac_check_if_running(&ndev) == -EBUSY);
+    } else {
+        return 2;
+    }
     return 0;
 }
 '''
@@ -499,22 +911,40 @@ class DriverTests(unittest.TestCase):
                 'watchdog': WATCHDOG + function(meson, 'static void meson_calibration_expire(') +
                             function(meson, 'static ssize_t ce_calibration_store(') + WATCHDOG_CASES,
                 'resume': RESUME + ''.join(function(main, signature) for signature in (
-                    'static int stmmac_release(', 'int stmmac_suspend(', 'int stmmac_resume(')) +
+                    'static int stmmac_open(', 'static int stmmac_release(', 'int stmmac_suspend(',
+                    'int stmmac_resume(')) +
                     RESUME_CASES,
             }
             if 'static int meson_calibration_reopen(' in meson:
                 programs['switching'] = SWITCHING + ''.join(
                     line + '\n' for line in meson.splitlines() if line.startswith('#define CALIBRATION_')) + ''.join(function(meson, signature) for signature in (
                     'static int meson_calibration_check(', 'static void meson_calibration_write(',
+                    'static int meson_calibration_init(',
+                    'static bool meson_calibration_stopped(', 'static void meson_calibration_reopen_done(',
                     'static int meson_calibration_reopen(', 'static int meson_calibration_switch(',
                     'static int meson_calibration_restore(', 'static void meson_calibration_retry(',
-                    'static ssize_t ce_calibration_store(')) + SWITCHING_CASES
+                    'static ssize_t ce_calibration_show(', 'static ssize_t ce_calibration_store(',
+                    'static int meson6_dwmac_resume(') if signature in meson) + SWITCHING_CASES
+            ethtool = (root / 'stmmac_ethtool.c').read_text()
+            programs['ethtool'] = ETHTOOL + ''.join(function(ethtool, signature) for signature in (
+                'static int stmmac_check_if_running(',
+                'static int stmmac_ethtool_getsettings(', 'static int stmmac_ethtool_setsettings(',
+                'stmmac_get_pauseparam(struct', 'stmmac_set_pauseparam(struct',
+                'static void stmmac_get_ethtool_stats(', 'static int stmmac_ethtool_op_get_eee(',
+                'static int stmmac_ethtool_op_set_eee(')).replace(
+                'stmmac_get_pauseparam(struct', 'static void stmmac_get_pauseparam(struct').replace(
+                'stmmac_set_pauseparam(struct', 'static int stmmac_set_pauseparam(struct') + ETHTOOL_CASES
+            programs['ethtool-noprive'] = programs['ethtool'].replace('#define CONFIG_AMLOGIC_ETH_PRIVE 1\n', '', 1)
             for name, text in programs.items():
                 path = cls.directory / (label + '-' + name + '.c')
                 path.write_text(text)
                 binary = path.with_suffix('')
-                subprocess.run(['cc', '-std=gnu11', '-Werror=implicit-function-declaration',
-                                str(path), '-o', str(binary)], check=True, capture_output=True)
+                # The no-PRIVE build must stay warning-free, like the W=1 kernel build.
+                strict = ['-Wall', '-Werror=unused-variable'] if name == 'ethtool-noprive' else []
+                built = subprocess.run(['cc', '-std=gnu11', '-Werror=implicit-function-declaration', *strict,
+                                        str(path), '-o', str(binary)], capture_output=True, text=True)
+                if built.returncode:
+                    raise RuntimeError(f'{label}-{name} did not compile:\n{built.stderr}')
                 cls.binaries[label, name] = binary
                 cls.hashes[label + '-' + name] = hashlib.sha256(text.encode()).hexdigest()
 
@@ -556,8 +986,14 @@ class DriverTests(unittest.TestCase):
     def test_resume_apply_failure_does_not_double_disable_napi(self):
         self.check('resume', 'early')
 
-    def test_resume_reopen_failure_stays_up_and_later_close_or_suspend_is_safe(self):
-        self.check('resume', 'open')
+    def test_resume_allocation_failure_stays_up_and_later_close_or_suspend_is_safe(self):
+        self.check('resume', 'alloc')
+
+    def test_resume_irq_failure_after_hw_setup_stops_dma_and_releases_ptp(self):
+        self.check('resume', 'irq')
+
+    def test_resume_wake_irq_failure_releases_main_irq_and_hardware(self):
+        self.check('resume', 'wol')
 
     def test_successful_resume_reopens_quietly_without_admin_bounce(self):
         self.check('resume', 'success')
@@ -586,6 +1022,48 @@ class DriverTests(unittest.TestCase):
 
     def test_pending_reopen_is_dropped_when_interface_is_taken_down(self):
         self.check('switching', 'admindown')
+
+    def test_stale_pending_reopen_after_down_up_still_writes_new_timing(self):
+        self.check('switching', 'stale')
+
+    def test_status_reports_running_and_pending_from_open_state(self):
+        self.check('switching', 'show')
+
+    def test_platform_resume_reopens_only_a_stopped_running_interface(self):
+        self.check('switching', 'pmresume', True)
+
+    def test_first_open_with_phy_delay_falls_back_to_vendor_timing_on_every_open(self):
+        self.check('switching', 'firstopen')
+
+    def test_transient_mdio_error_keeps_accepted_timing_and_retries_reopen(self):
+        self.check('switching', 'mdio')
+
+    def test_transient_mdio_error_in_first_resume_reopen_keeps_accepted_timing(self):
+        self.check('switching', 'resumemdio')
+
+    def test_persistent_mdio_error_on_reopen_falls_back_to_vendor_timing(self):
+        self.check('switching', 'mdiofallback')
+
+    def test_normal_open_resets_reopen_retry_count_before_a_later_resume(self):
+        self.check('switching', 'stalecount')
+
+    def test_resume_of_a_stopped_interface_gets_a_fresh_retry_budget(self):
+        self.check('switching', 'resumebudget')
+
+    def test_pending_reopen_reports_phy_refused_timing(self):
+        self.check('switching', 'pendingrefused')
+
+    def test_pending_reopen_failure_does_not_stage_refused_timing(self):
+        self.check('switching', 'pendingfail')
+
+    def test_ethtool_queries_without_phy_during_pending_reopen_are_safe(self):
+        self.check('ethtool', 'nophy')
+
+    def test_ethtool_queries_with_phy_still_reach_phy(self):
+        self.check('ethtool', 'phy', True)
+
+    def test_ethtool_running_check_builds_without_amlogic_private_config(self):
+        self.check('ethtool-noprive', 'noprive', True)
 
 if __name__ == '__main__':
     unittest.main()
