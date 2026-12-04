@@ -64,10 +64,15 @@ class FakeAdapter:
         self.original = 30
         self.lease = False
         self.commands = []
+        self.carrier = True
+        self.speed = 1000
 
     def capabilities(self):
         return {'index': self.index, 'lease': self.lease, 'applied': True,
                 'default_index': 0, 'error': 0, 'generation': 0}
+
+    def link_state(self):
+        return {'carrier': self.carrier, 'speed_mbps': self.speed if self.carrier else None}
 
     def write(self, command):
         self.commands.append(command)
@@ -246,6 +251,96 @@ class TransactionTests(unittest.TestCase):
                             mock.Mock(side_effect=OSError('accept failed')))
         self.assertEqual(slot_bytes(self.store), before)
 
+    def test_status_with_admin_down_interface_and_rejected_timing_then_clear(self):
+        self.store.replace('active', profile(4))
+        self.store.replace('previous', profile(29))
+        self.adapter.index = -1
+        self.adapter.carrier = False
+        capabilities = self.adapter.capabilities
+        def rejected():
+            return dict(capabilities(), rejected=4, applied=False)
+        worker = service.Service(self.store)
+        with mock.patch.object(self.adapter, 'link_ready', side_effect=OSError(22, 'Invalid argument')), \
+                mock.patch.object(self.adapter, 'capabilities', side_effect=rejected), \
+                mock.patch.object(service, 'adapters', return_value=[self.adapter]), \
+                mock.patch.object(service, 'BOOT_STATUS', Path(self.temporary.name) / 'missing'):
+            status = worker.status()
+        self.assertFalse(status['adapter']['gigabit_full'])
+        self.assertFalse(status['adapter']['carrier'])
+        self.assertEqual(status['profile']['configured_index'], 4)
+        self.assertIn('saved timing 4 was not used', status['application_error'])
+        with mock.patch.object(service, 'boot_status'):
+            worker.control('clear', self.adapter)
+        self.assertIsNone(self.store.load())
+        self.assertEqual(self.store.load('previous')['index'], 4)
+
+    def test_clear_reports_success_when_only_boot_record_fails(self):
+        self.store.replace('active', profile(30))
+        with mock.patch.object(service, 'boot_status', side_effect=OSError('run full')):
+            service.Service(self.store).control('clear', self.adapter)
+        self.assertIsNone(self.store.load())
+        self.assertEqual(self.adapter.index, -1)
+
+    def test_repeat_calibration_at_same_timing_keeps_distinct_previous(self):
+        self.store.replace('active', profile(30))
+        self.store.replace('previous', profile(25))
+        self.store.save(profile(30), self.adapter.identity, lambda: None)
+        self.assertEqual(self.store.load()['index'], 30)
+        self.assertEqual(self.store.load('previous')['index'], 25)
+
+    def test_restore_over_invalid_active_keeps_valid_previous(self):
+        self.store.replace('active', {'schema': 1, 'index': 29})
+        self.store.replace('previous', profile(25))
+        with mock.patch.object(service, 'boot_status'):
+            service.Service(self.store).control('restore', self.adapter)
+        self.assertEqual(self.store.load()['index'], 25)
+        self.assertEqual(self.store.load('previous')['index'], 25)
+        self.assertEqual(self.adapter.index, 25)
+
+    def test_restore_lan_over_public_keeps_public_as_previous(self):
+        self.store.replace('active', public_profile(21))
+        self.store.replace('previous', profile(25))
+        active = slot_bytes(self.store)['active']
+        with mock.patch.object(service, 'boot_status'):
+            service.Service(self.store).control('restore', self.adapter)
+        self.assertEqual(self.store.load()['index'], 25)
+        self.assertEqual(slot_bytes(self.store)['previous'], active)
+
+    def test_restore_names_a_slow_link_instead_of_blaming_the_timing(self):
+        self.store.replace('active', profile(30))
+        self.store.replace('previous', profile(25))
+        before = slot_bytes(self.store)
+        self.adapter.speed = 100
+        with mock.patch.object(self.adapter, 'wait_ready',
+                               side_effect=cal.CalibrationError('No gigabit link')), \
+                mock.patch.object(service, 'boot_status'):
+            with self.assertRaisesRegex(cal.CalibrationError,
+                                        r'100 Mb/s instead of 1 Gb/s.*earlier timing was put back$'):
+                service.Service(self.store).control('restore', self.adapter)
+        self.assertEqual(slot_bytes(self.store), before)
+        self.assertEqual(self.adapter.index, 30)
+
+    def test_restore_reports_a_refused_rollback_even_on_a_slow_link(self):
+        self.store.replace('active', profile(30))
+        self.store.replace('previous', profile(25))
+        before = slot_bytes(self.store)
+        self.adapter.speed = 100
+        write = self.adapter.write
+
+        def refuse_rollback(command):
+            if command == 'profile 30':
+                raise OSError(22, 'refused')
+            write(command)
+        with mock.patch.object(self.adapter, 'wait_ready',
+                               side_effect=cal.CalibrationError('No gigabit link')), \
+                mock.patch.object(self.adapter, 'write', side_effect=refuse_rollback), \
+                mock.patch.object(service, 'boot_status'):
+            with self.assertRaisesRegex(cal.CalibrationError, 'earlier timing could not be put back') as caught:
+                service.Service(self.store).control('restore', self.adapter)
+        self.assertNotIn('was put back', str(caught.exception))
+        self.assertEqual(slot_bytes(self.store), before)
+        self.assertEqual(self.adapter.index, 25)
+
     def test_clear_oversized_profile_fails_before_driver_or_slot_changes(self):
         self.store.directory.joinpath('active.json').write_bytes(b'x' * (64 * 1024 + 1))
         self.store.replace('previous', profile(30))
@@ -356,7 +451,8 @@ class TransactionTests(unittest.TestCase):
                         if failed_link else None), \
                         mock.patch.object(self.adapter, 'capabilities',
                             side_effect=[{'index': 28, 'applied': True},
-                                         {'index': 29, 'applied': False}]), \
+                                         {'index': 29, 'applied': False},
+                                         {'index': 28, 'applied': True}]), \
                         mock.patch.object(self.adapter, 'write', side_effect=recording), \
                         mock.patch.object(service, 'boot_status') as receipt:
                     worker.run_control('restore', self.adapter)
@@ -457,6 +553,29 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(self.adapter.index, 21)
         self.assertEqual(self.store.load()['index'], 21)
         self.assertFalse(self.adapter.lease)
+
+    def test_lan_recalibration_at_saved_timing_reports_unchanged_and_keeps_previous(self):
+        for active, changed in ((profile(21), False), (public_profile(21), True)):
+            with self.subTest(kind=active.get('kind', 'lan')):
+                self.store.replace('active', active)
+                self.store.replace('previous', profile(25))
+                self.adapter = FakeAdapter()
+                job = self.job()
+                updates = []
+                original_update = job.update
+                job.update = lambda value: (updates.append(value), original_update(value))
+
+                def test(reverse, seconds, source):
+                    if seconds == 2 and self.adapter.index not in (20, 21, 22, 23):
+                        raise cal.CandidateError('CRC')
+                    return evidence()
+
+                with mock.patch.object(job, 'test', side_effect=test):
+                    job.run()
+                self.assertEqual(self.store.load()['index'], 21)
+                self.assertEqual(self.store.load()['schema'], 1)
+                self.assertEqual(self.store.load('previous')['index'], 25)
+                self.assertEqual(updates[-1]['changed'], changed)
 
     def test_lan_link_training_crc_noise_does_not_reject_good_timings(self):
         job = self.job()
@@ -1399,14 +1518,50 @@ class ManualTimingTests(unittest.TestCase):
         self.assertEqual(slot_bytes(self.store),before)
         self.assertEqual(self.adapter.commands,[])
 
-    def test_manual_storage_failure_does_not_change_runtime_or_slots(self):
+    def test_manual_storage_failure_restores_runtime_and_slots(self):
         self.store.replace('previous',profile(29))
         before=slot_bytes(self.store)
         with mock.patch.object(self.store,'replace',side_effect=OSError('disk full')):
             with self.assertRaises(OSError):
                 self.worker.control('manual',self.adapter,31)
         self.assertEqual(slot_bytes(self.store),before)
-        self.assertEqual(self.adapter.commands,[])
+        # The driver is changed and checked first, then put back.
+        self.assertEqual(self.adapter.commands,['profile 31','profile 30'])
+        self.assertEqual(self.adapter.index,30)
+
+    def test_interrupted_manual_save_never_leaves_unapplied_timing_for_boot(self):
+        for point in ('driver','storage'):
+            with self.subTest(point=point):
+                self.store.replace('active',profile(30))
+                self.store.replace('previous',profile(29))
+                self.adapter=FakeAdapter()
+                write=self.adapter.write
+                def interrupted_write(command):
+                    if point=='driver' and command=='profile 4':
+                        raise KeyboardInterrupt
+                    write(command)
+                patches=[mock.patch.object(self.adapter,'write',side_effect=interrupted_write)]
+                if point=='storage':
+                    patches.append(mock.patch.object(self.store,'replace_bytes',
+                                                     side_effect=KeyboardInterrupt))
+                with patches[0], (patches[1] if len(patches)>1 else mock.MagicMock()):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.worker.control('manual',self.adapter,4)
+                self.assertEqual(self.store.load()['index'],30)
+                boot=FakeAdapter(); boot.index=-1
+                with mock.patch.object(service,'ProfileStore',return_value=self.store), \
+                        mock.patch.object(service,'adapters',return_value=[boot]):
+                    self.assertEqual(service.apply_profile(),0)
+                self.assertEqual(boot.index,30)
+
+    def test_manual_ordinary_driver_failure_leaves_slots_untouched(self):
+        self.store.replace('active',profile(30))
+        self.store.replace('previous',profile(29))
+        before=slot_bytes(self.store)
+        with mock.patch.object(self.adapter,'write',side_effect=OSError('driver refused')):
+            with self.assertRaises(OSError):
+                self.worker.control('manual',self.adapter,4)
+        self.assertEqual(slot_bytes(self.store),before)
 
     def test_manual_readback_failure_restores_both_slots_and_original_runtime(self):
         self.store.replace('active',profile(30))
@@ -1803,14 +1958,29 @@ class ShareJobTests(unittest.TestCase):
     def test_clean_saved_timing_seeds_window_and_both_edges_are_confirmed(self):
         self.adapter.good = {29, 30}
         self.store.replace('active', profile(30))
+        self.store.replace('previous', profile(26))
+        before = self.store.snapshot()
         self.adapter.write('set 7')
         self.adapter.commands.clear()
         self.job().run()
         self.assertEqual(self.sets(), [30, 31, 29, 28, 30, 30])
-        saved = self.store.load()
-        self.assertEqual((saved['index'], saved['window']), (30, [29, 30]))
-        self.assertEqual(len(saved['verification']['rounds']), 2)
+        self.assertEqual(self.store.snapshot(), before)
+        self.assertEqual(self.adapter.index, 30)
+        self.assertFalse(self.adapter.lease)
+        self.assertEqual(self.updates[-1]['window'], [29, 30])
         self.assertFalse(self.updates[-1]['changed'])
+
+    def test_share_result_upgrades_manual_profile_at_the_same_timing(self):
+        self.adapter.good = {29, 30}
+        self.store.replace('active', {'schema': 3, 'kind': 'manual_unverified',
+                                      'identity': self.adapter.identity, 'index': 30,
+                                      'manually_set_at': 1_700_000_000})
+        self.store.replace('previous', profile(26))
+        previous = slot_bytes(self.store)['previous']
+        self.job().run()
+        self.assertEqual(self.store.load()['kind'], cal.SHARE_KIND)
+        self.assertEqual(slot_bytes(self.store)['previous'], previous)
+        self.assertTrue(self.updates[-1]['changed'])
 
     def test_search_from_broken_timing_stops_at_first_bounded_window(self):
         self.adapter.good = {30, 31, 3, 4, 5, 6, 7}

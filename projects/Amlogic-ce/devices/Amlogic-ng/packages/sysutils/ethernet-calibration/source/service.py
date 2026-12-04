@@ -30,6 +30,22 @@ def boot_status(value):
     os.replace(temporary, BOOT_STATUS)
 
 
+def commit_boot_status(value):
+    # The saved change already happened; a lost /run receipt must not report it as failed.
+    try:
+        boot_status(value)
+    except OSError as error:
+        log.warning('Ethernet calibration boot record update failed: %s', error)
+
+
+def slow_link(adapter):
+    state = adapter.link_state()
+    if state['carrier'] and state['speed_mbps'] and state['speed_mbps'] < 1000:
+        return ('Ethernet connected at %d Mb/s instead of 1 Gb/s; check the cable and '
+                'switch port' % state['speed_mbps'])
+    return None
+
+
 def apply_profile():
     """Validate stored evidence and apply timing; never run boot traffic tests."""
     store = ProfileStore()
@@ -185,6 +201,10 @@ class Service:
         capabilities = adapter.capabilities()
         if capabilities.get('error'):
             result['application_error'] = 'Driver timing application failed (%s)' % capabilities['error']
+        if capabilities.get('rejected', -1) >= 0:
+            result['application_error'] = (
+                'The Ethernet chip adds its own receive delay, so saved timing %d was not used; '
+                'the factory timing is active' % capabilities['rejected'])
         profile_state = 'inactive' if profile_error else 'not_saved'
         profile_margin = None
         valid_profile = None
@@ -226,8 +246,15 @@ class Service:
             boot = json.loads(BOOT_STATUS.read_text())
             if boot['state'] == 'failed' and profile_state != 'applied':
                 result['application_error'] = boot.get('error')
+        # Carrier reads fail with EINVAL while the interface is down; recovery must stay offered.
+        link = adapter.link_state()
+        try:
+            gigabit = adapter.link_ready()
+        except OSError:
+            gigabit = False
         result['adapter'] = {'name': adapter.name, 'identity': adapter.identity,
-                             'gigabit_full': adapter.link_ready()}
+                             'gigabit_full': gigabit, 'carrier': link['carrier'],
+                             'speed_mbps': link['speed_mbps']}
         result['profile'] = {'state': profile_state, 'index': capabilities['index']}
         result['timing'] = {
             'index': capabilities['default_index'] if capabilities['index'] < 0 else capabilities['index'],
@@ -327,6 +354,7 @@ class Service:
             profile = {'schema': 3, 'kind': 'manual_unverified', 'identity': adapter.identity,
                        'index': index, 'manually_set_at': time.time()}
             applied = False
+            accepted = {}
             def apply():
                 nonlocal applied
                 # A rejected write is already rolled back by the driver; reopening again would
@@ -336,10 +364,13 @@ class Service:
                 cap = adapter.capabilities()
                 if cap['lease'] or cap.get('error') or cap['index'] != index:
                     raise CalibrationError('Driver did not accept manually entered timing')
-                boot_status({'state': 'applied' if cap['applied'] else 'pending',
+                accepted.update(cap)
+            def record():
+                boot_status({'state': 'applied' if accepted['applied'] else 'pending',
                              'index': index, 'kind': 'manual_unverified'})
             try:
-                self.store.save(profile, adapter.identity, apply)
+                # Driver first: an interrupted save must never leave an unapplied timing for boot.
+                self.store.save(profile, adapter.identity, apply, apply_first=True, commit=record)
             except (OSError, CalibrationError) as error:
                 if applied:
                     try:
@@ -388,7 +419,7 @@ class Service:
                     if old_index >= 0:
                         adapter.write('profile ' + str(old_index))
                 raise
-            boot_status({'state': 'not_saved'})
+            commit_boot_status({'state': 'not_saved'})
             self.health.reset()
             self.update({'phase': 'cleared'})
             return
@@ -407,14 +438,27 @@ class Service:
                     raise CalibrationError('Saved Ethernet setting was not applied')
                 self.store.save(profile, adapter.identity, lambda: None)
             except (OSError, CalibrationError) as error:
+                # A slower link is usually the cable or switch, not the timing; say so.
+                slow = slow_link(adapter)
                 try:
                     adapter.write('profile ' + str(old_index) if old_index >= 0 else 'default')
+                    if adapter.capabilities()['index'] != old_index:
+                        raise CalibrationError('the driver kept the restored timing')
+                except (OSError, CalibrationError) as rollback_error:
+                    raise CalibrationError('%s; the earlier timing could not be put back (%s)'
+                                           % (error, rollback_error)) from error
+                try:
                     adapter.wait_ready(threading.Event())
                 except (OSError, CalibrationError) as rollback_error:
-                    raise CalibrationError('%s; the earlier timing was put back but Ethernet did '
-                                           'not reconnect (%s)' % (error, rollback_error)) from error
+                    # wait_ready needs gigabit; a slower carrier did reconnect.
+                    slow = slow_link(adapter)
+                    if not slow:
+                        raise CalibrationError('%s; the earlier timing was put back but Ethernet '
+                                               'did not reconnect (%s)' % (error, rollback_error)) from error
+                if slow:
+                    raise CalibrationError(slow + '; the earlier timing was put back') from error
                 raise
-            boot_status({'state': 'applied', 'index': index})
+            commit_boot_status({'state': 'applied', 'index': index})
             self.health.reset()
             self.update({'phase': 'restored'})
             return

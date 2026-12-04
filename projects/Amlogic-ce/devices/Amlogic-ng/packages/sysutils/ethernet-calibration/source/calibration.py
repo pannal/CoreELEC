@@ -334,7 +334,7 @@ def validate_share_profile(profile):
                 raise ValueError('Share verification criteria were not met')
             generations.append(evidence['generation'])
         if narrow and generations[1] <= generations[0]:
-            raise ValueError('Share verification did not reopen Ethernet')
+            raise ValueError('Share verification did not re-apply the timing')
     except (KeyError, TypeError, ValueError) as error:
         raise CalibrationError('Saved share profile failed verification criteria') from error
 
@@ -401,7 +401,7 @@ def validate_public_profile(profile):
                 raise ValueError('Invalid onboard source address')
             generations.append(evidence['generation'])
         if generations[1] <= generations[0]:
-            raise ValueError('Public verification did not reopen Ethernet')
+            raise ValueError('Public verification did not re-apply the timing')
     except (KeyError, TypeError, ValueError) as error:
         raise CalibrationError('Saved public profile failed repeated error-check criteria') from error
 
@@ -479,8 +479,13 @@ class ProfileStore:
                 if current != content:
                     self.replace_bytes(name, content)
 
-    def save(self, profile, identity, accept):
-        validate_profile(profile, identity)
+    def save(self, profile, identity, accept, apply_first=False, commit=None):
+        """Save profile, keeping the last distinct valid timing as the rollback slot.
+
+        With apply_first the driver change is made and checked before any file is
+        replaced, so an interrupted save never leaves an unconfirmed timing for boot.
+        """
+        index = validate_profile(profile, identity)
         snapshot = self.snapshot()
         previous = self.load()
         older = self.load('previous')
@@ -488,16 +493,36 @@ class ProfileStore:
             for existing in (previous, older):
                 if existing is not None:
                     validate_profile(existing, identity)
-        preserve_lan = (previous is not None and
-                        previous.get('kind') in ('public_error_checked', 'manual_unverified', SHARE_KIND) and
-                        older is not None and older.get('schema') == 1)
-        if preserve_lan:
-            validate_profile(older, identity)
+
+        def valid_index(value):
+            if value is None:
+                return None
+            try:
+                return validate_profile(value, identity)
+            except CalibrationError:
+                return None
+
+        active_index = valid_index(previous)
+        older_index = valid_index(older)
+        if previous is None or active_index == index:
+            # Reconfirming the same timing: the active file is not a distinct fallback.
+            rotate = False
+        elif active_index is None:
+            rotate = older_index is None
+        else:
+            rotate = not (previous.get('kind') in ('public_error_checked', 'manual_unverified', SHARE_KIND) and
+                          older is not None and older.get('schema') == 1 and
+                          older_index is not None and older_index != index)
         try:
-            if previous is not None and not preserve_lan:
-                self.replace('previous', previous)
+            if apply_first:
+                accept()
+            if rotate:
+                self.replace_bytes('previous', snapshot['active'])
             self.replace('active', profile)
-            accept()
+            if not apply_first:
+                accept()
+            if commit is not None:
+                commit()
         except (OSError, CalibrationError):
             self.restore(snapshot)
             raise
@@ -568,6 +593,16 @@ class Adapter:
         return ((self.root / 'carrier').read_text().strip() == '1' and
                 (self.root / 'speed').read_text().strip() == '1000' and
                 (self.root / 'duplex').read_text().strip() == 'full')
+
+    def link_state(self):
+        """Carrier and speed for status; an admin-down interface reads as no link."""
+        try:
+            if (self.root / 'carrier').read_text().strip() != '1':
+                return {'carrier': False, 'speed_mbps': None}
+            speed = int((self.root / 'speed').read_text().strip())
+        except (OSError, ValueError):
+            return {'carrier': False, 'speed_mbps': None}
+        return {'carrier': True, 'speed_mbps': speed if speed > 0 else None}
 
     def address(self):
         import fcntl
@@ -822,7 +857,8 @@ class Job:
                     self.settle()
                     source = self.adapter.address()
                     for repetition in range(repetitions):
-                        # Reopen between narrow-window rounds to verify reapplication too.
+                        # Re-apply between narrow-window rounds (new driver generation) so the
+                        # timing is shown to apply again, not only once.
                         if repetition:
                             self.adapter.write('set ' + str(chosen))
                             self.wait_ready()
@@ -860,9 +896,21 @@ class Job:
                     raise Cancelled('Calibration cancelled before saving')
                 self.adapter.write('accept')
 
+            try:
+                active = self.store.load()
+            except CalibrationError:
+                active = None
+            changed = True
+            if active is not None and active.get('schema') == 1:
+                try:
+                    changed = validate_profile(active, self.adapter.identity) != chosen
+                except CalibrationError:
+                    pass
+            # Refresh the evidence; the save keeps the distinct previous timing.
             self.store.save(profile, self.adapter.identity, accept)
             accepted = True
-            self.update({'phase': 'complete', 'index': chosen, 'window': window})
+            self.update({'phase': 'complete', 'index': chosen, 'window': window,
+                         'changed': changed})
         finally:
             self.scan_probe = False
             self.lease_stop.set()
@@ -1201,7 +1249,10 @@ class ShareJob(Job):
                        'index': chosen, 'window': window, 'verified_at': int(time.time()),
                        'verification': {'rounds': rounds}}
             changed = True
-            if active is not None:
+            if active is not None and (active.get('kind') == SHARE_KIND or
+                                       active.get('schema') == 1):
+                # Same timing with equal or stronger evidence: nothing to save. A manual or
+                # public profile at the same timing is upgraded to share evidence.
                 try:
                     changed = validate_profile(active, self.adapter.identity) != chosen
                 except CalibrationError:
@@ -1217,7 +1268,11 @@ class ShareJob(Job):
                     raise Cancelled('Calibration cancelled before saving')
                 self.adapter.write('accept')
 
-            self.store.save(profile, self.adapter.identity, accept)
+            if changed:
+                self.store.save(profile, self.adapter.identity, accept)
+            else:
+                # Same timing as the saved profile: keep both files byte-for-byte.
+                accept()
             accepted = True
             self.update({'phase': 'complete', 'kind': SHARE_KIND, 'index': chosen,
                          'window': window, 'changed': changed, 'receive_bps': rounds[-1]['bps'],

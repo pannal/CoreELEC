@@ -40,7 +40,8 @@ which timing to verify. A candidate is rejected on any CRC increase and passes
 after at least 64 MiB onboard receive in 2-15 s. The middle of the window is then
 verified for 30 s with zero CRC errors, at least 200 Mbit/s onboard receive and
 at least 90% of the add-on's reported bytes on the onboard counters. Windows
-narrower than three indices are verified twice with a reopen in between and
+narrower than three indices are verified twice, with the timing re-applied in
+between (the driver generation must advance), and
 prefer the saved timing. The result is saved as schema 5,
 `kind: share_receive_checked` (receive direction only). Errors carry a `reason`:
 `no_traffic` (the add-on stopped reporting or no bytes arrived), `too_slow`,
@@ -76,8 +77,8 @@ are applied at boot as before. Schemas 1/2/3/4/5 remain offline-compatible.
 
 Live progress reports phase, the actual zero-based timing index and candidate
 position/total, verification round, elapsed time, reconnect countdown and received
-payload/traffic time. Busy status never queries a driver locked during
-reopen. Cancel remains responsive and shows restoration in progress; committed
+payload/traffic time. Busy status never queries a driver locked during a
+timing change. Cancel remains responsive and shows restoration in progress; committed
 manual/factory/profile operations are not advertised as cancellable. No completion
 ETA or sender/wire rate is inferred from these counters. The progress modal closes
 before the result modal opens. An unchanged-current public pass leads with
@@ -95,11 +96,12 @@ Previous/Next controls; digits, Delete, OK and **Cancel** are visible. Port entr
 uses the same modal with a fresh 5201 default; IP entry starts at 0.0.0.0.
 Cancel and remote Back both discard entry without starting a job.
 Factory-setting and previous-calibration operations acknowledge immediately
-and report progress while the driver reopens the port, rather than timing out
+and report progress while the driver changes the timing and the link
+renegotiates, rather than timing out
 the UI's control socket. A successful factory reset does not promise that the
 factory timing is healthy; recent corruption is reported independently.
 Restoring a previous profile reports reconnecting until the gigabit link
-recovers (up to 20 seconds after driver reopen) and driver application is
+recovers (up to 20 seconds after the timing change) and driver application is
 confirmed. Failure is explicit, not a successful restore notification.
 This manual restore wait does not require DHCP or run traffic tests.
 
@@ -112,7 +114,7 @@ During short scan probes, new hardware CRC errors reject the candidate without
 waiting for the remaining traffic duration. Polling also covers link recovery.
 The owned traffic process is terminated before proceeding. Clean-candidate
 final verification still runs for its full required duration.
-Early rejection saves unnecessary traffic, not PHY-reopen or address-recovery
+Early rejection saves unnecessary traffic, not link or address-recovery
 time. Each setting can still require up to 20 seconds for link/address recovery;
 a complete LAN scan can take several minutes. A coordinated AM6B+ trial took
 about 12 minutes including both narrow-window verification rounds. The pre-test
@@ -120,10 +122,10 @@ dialog states that estimate and the 25-minute policy limit. No recovery
 or verification gate is shortened merely to make the progress bar finish sooner.
 
 Wide windows require 30 seconds in each direction. Narrow windows require two
-complete 30-second bidirectional rounds, with a PHY reopen between rounds.
+complete 30-second bidirectional rounds, with the timing re-applied between rounds.
 Every round must pass; narrower demonstrated timing margin is displayed
 separately from measured Ethernet health, not as corruption or unverified health.
-LAN readiness captures an available onboard IPv4 after each PHY reopen,
+LAN readiness captures an available onboard IPv4 after each timing change,
 including between narrow-window verification rounds. DHCP need not restore its
 old address. Source/route/counter identity remains strict within each measurement;
 an address change during traffic is still inconclusive, never a clean result.
@@ -141,14 +143,14 @@ about 25 MB. If no CRC corruption is observed, it does not change or save timing
 Only measured hardware CRC triggers a temporary, guarded timing search over
 supported indices0-31. Candidates get three-second receive screens; corrupt
 candidates terminate early. A promising candidate must then pass two complete
-20-second receive checks, with a PHY reopen between them. Each full check needs
+20-second receive checks, with the timing re-applied between them. Each full check needs
 at least20MB,18-21 seconds, an actual8-12Mbps receive rate, zero CRC, and matching
 onboard interface/source/index/generation evidence. Public congestion, busy
 servers, timeout, low traffic and link/identity changes are
 inconclusive: they do not reject timing and cause restoration rather than retries.
 The first repeatedly verified candidate is automatically saved, with an explicit
 reduced-evidence profile type; this does not certify gigabit throughput.
-After each reopen, recovery waits for both gigabit carrier and an available
+After each timing change, recovery waits for both gigabit carrier and an available
 onboard IPv4 address, allowing DHCP to recover without forcing its old address.
 Fresh hardware CRC during this recovery rejects that timing early. A candidate's
 DHCP/link timeout is inconclusive, not corruption or a clean result. The job
@@ -185,8 +187,8 @@ Jobs have a 1500-second policy deadline as well as connection/command deadlines.
 There are no scheduled public tests.
 No alternate IP, port or server is silently tried on failure. Busy/refused,
 unavailable and unsupported-protocol errors are explicit.
-Scan progress and cancellation stay responsive during PHY reopen; traffic probes
-wait for an available onboard link/IPv4 after reopening.
+Scan progress and cancellation stay responsive during timing changes; traffic
+probes wait for an available onboard link/IPv4 after each change.
 Factory-setting/profile transactions already in progress are not cancellable;
 closing their progress UI does not undo an acknowledged driver/storage change.
 
@@ -195,9 +197,10 @@ Profiles live in `/storage/.config/ethernet-calibration/active.json` and
 hardware/backend identity and verification evidence, not server addresses.
 Existing schema1 LAN profiles retain their full bidirectional acceptance policy.
 Schema2 `public_error_checked` profiles require two measured receive rounds and
-distinct reopen generations; they cannot masquerade as LAN gigabit profiles.
+distinct driver generations (timing re-applied between rounds); they cannot masquerade as LAN gigabit profiles.
 Both types apply offline at boot through the same guarded driver interface.
-Public saves keep a previous LAN profile when replacing a public profile, and
+Public saves keep a previous LAN profile when replacing a public profile (unless
+the new timing equals the LAN timing, which then is no distinct fallback), and
 clearing a public active profile also retains validated previous LAN history.
 An invalid active document is not promoted over verified previous history.
 Clear does not modify either slot before the driver accepts release-default
@@ -208,8 +211,8 @@ The boot service validates and stages a compatible profile before ConnMan.
 Boot validation checks stored evidence/schema and adapter compatibility only;
 it does not run traffic tests, contact a server or require an IPv4 address.
 Server availability and speed-test throughput never gate normal startup.
-The driver applies it after PHY initialization and before traffic, including
-reopen/resume. Profiles survive ordinary upgrades without modifying DTBs.
+The driver applies it after PHY initialization and before traffic, on every
+open and resume. Profiles survive ordinary upgrades without modifying DTBs.
 An incompatible profile stays inactive and requires recalibration; an unreadable
 profile within the 64KiB profile limit is reported and can be explicitly cleared
 in the UI. An oversized file is refused before any driver/slot change; it requires
@@ -245,14 +248,21 @@ rejects unsupported indices. Temporary scan settings have a renewable
 verification restore accepted timing. Power loss uses only atomically written,
 fully verified profiles at the next boot.
 An entered watchdog callback rechecks the current expiry after acquiring RTNL,
-so it cannot roll back a renewed or newly begun lease. Resume reapplies timing
-through the normal checked reopen after NAPI/device attachment is balanced;
-application failure returns an error with the interface administratively down,
-not an up-but-disabled interface that can hang a subsequent close.
+so it cannot roll back a renewed or newly begun lease. While the interface is
+running, timing changes are written in place (as on a link-speed change), without
+tearing down the DMA rings; while it is down, the timing is staged for the next
+open. Resume reopens through the checked path after NAPI/device attachment is
+balanced. If that reopen fails (for example a transient allocation failure), the
+driver quietly retries a few times, then every 5 seconds and finally every
+minute; the interface is not left administratively down, and ethtool queries
+return busy until it reopens. A timing command during that wait is applied by
+the retry; if the retry fails, the command is refused and not left staged.
 This checked resume path is gated on the registered calibration callback;
 other adapters retain their vendor resume path.
-If rollback cannot reopen the accepted timing, the port is left down with that
-timing pending and an explicit error, never running an unverified candidate.
+If the PHY reports its own receive delay when the interface opens, a saved timing
+is not used: the factory timing is applied, the open still succeeds, and status
+reports the refused index in `rejected` (-1 when nothing was refused). Settings
+explains this and offers clearing the saved timing.
 
 The initial backend recognizes only `g12b_AM6b_b4g`. Its vendor DT omits
 `phy-mode`; the driver preserves that known legacy interface representation
