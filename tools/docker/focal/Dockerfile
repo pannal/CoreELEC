@@ -18,7 +18,7 @@ RUN adduser --disabled-password --gecos '' docker \
  && echo '%sudo ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers
 
 RUN apt-get update && apt-get install -y \
-    wget bash bc gcc-10 sed patch patchutils tar bzip2 gzip xz-utils zstd perl gawk gperf zip \
+    wget curl ca-certificates bash bc cpio gcc-10 sed patch patchutils tar bzip2 gzip xz-utils zstd perl gawk gperf zip \
       unzip diffutils lzop make file g++-10 xfonts-utils xsltproc default-jre-headless python3 \
       libc6-dev libncurses5-dev libjson-perl libxml-parser-perl libparse-yapp-perl \
       golang-1.22-go git openssh-client \
@@ -31,7 +31,9 @@ RUN apt-get update && apt-get install -y \
 RUN update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-10 100 \
     --slave /usr/bin/cpp cpp /usr/bin/cpp-10 \
     --slave /usr/bin/g++ g++ /usr/bin/g++-10 \
-    --slave /usr/bin/gcov gcov /usr/bin/gcov-10
+    --slave /usr/bin/gcov gcov /usr/bin/gcov-10 \
+    --slave /usr/bin/cc cc /usr/bin/gcc \
+    --slave /usr/bin/c++ c++ /usr/bin/g++
 RUN update-alternatives --config gcc
 
 USER docker
