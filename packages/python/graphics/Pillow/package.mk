@@ -12,7 +12,8 @@ PKG_DEPENDS_TARGET="toolchain Python3 zlib freetype libjpeg-turbo tiff libwebp"
 PKG_LONGDESC="The Python Imaging Library adds image processing capabilities to your Python interpreter."
 PKG_TOOLCHAIN="python"
 
-PKG_PYTHON_OPTS_TARGET="-Cplatform-guessing=disable -Cwebp=enable"
+# XCB may be present in the build sysroot but is not shipped on CoreELEC.
+PKG_PYTHON_OPTS_TARGET="-Cplatform-guessing=disable -Cwebp=enable -Cxcb=disable"
 
 post_makeinstall_target() {
   python_remove_source

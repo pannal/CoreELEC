@@ -262,6 +262,11 @@ ln -sT /run/kernel-overlays/modules ${INSTALL}/usr/lib/modules
 # Symlink overlayed firmware to /usr/lib/firmware
 ln -sT /run/kernel-overlays/firmware ${INSTALL}/usr/lib/firmware
 
+# Check the assembled root, including Python extensions and private runtimes.
+if [ "${PROJECT}" = "Amlogic-ce" ] && [ "${DEVICE}" = "Amlogic-ng" ]; then
+  python3 "${SCRIPTS}/check-image-libs.py" --readelf "${TARGET_PREFIX}readelf" "${BUILD}/image/system"
+fi
+
 # Make target dir
 mkdir -p ${TARGET_IMG}
 rm -rf ${TARGET_IMG}/${IMAGE_NAME}.kernel
