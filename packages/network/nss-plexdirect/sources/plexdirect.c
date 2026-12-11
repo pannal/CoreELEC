@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "dns-exceptions.h"
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
@@ -40,30 +42,38 @@ static int decode_host(const char *name, void *addr)
 
 struct host_data {
     char *aliases[1];
-    char *addresses[2];
-    struct in6_addr addr;
-    char name[];
+    char *addresses[];
 };
 
 // glibc also uses gethostbyname2_r for getaddrinfo, once per requested family.
 enum nss_status _nss_plexdirect_gethostbyname2_r(const char *name, int af,
         struct hostent *result, char *buffer, size_t buflen, int *err, int *herr)
 {
-    struct in6_addr addr;
-    int family = decode_host(name, &addr);
-    if (family == AF_UNSPEC) {
-        *herr = HOST_NOT_FOUND;
+    if (af != AF_INET && af != AF_INET6) {
+        *herr = NO_DATA;
         return NSS_STATUS_UNAVAIL;
     }
-    if (af != family) {
+
+    struct addresses addrs = {0};
+    int family = decode_host(name, &addrs.values[0]);
+    if (family == AF_UNSPEC) {
+        enum nss_status status = lookup_exception(name, af, &addrs, err, herr);
+        if (status != NSS_STATUS_SUCCESS)
+            return status;
+    } else if (af != family) {
         // [NOTFOUND=return] prevents an upstream lookup for the other family.
         *herr = NO_DATA;
         return NSS_STATUS_NOTFOUND;
+    } else {
+        addrs.count = 1;
     }
 
+    // Pack the pointer list, address bytes and original name into the NSS buffer.
     size_t pad = -(uintptr_t)buffer % _Alignof(struct host_data);
+    size_t size = af == AF_INET ? sizeof(struct in_addr) : sizeof(struct in6_addr);
+    size_t pointers = (addrs.count + 1) * sizeof(char *);
     size_t len = strlen(name) + 1;
-    if (buflen < pad + sizeof(struct host_data) + len) {
+    if (buflen < pad + sizeof(struct host_data) + pointers + addrs.count * size + len) {
         *err = ERANGE;
         *herr = NETDB_INTERNAL;
         return NSS_STATUS_TRYAGAIN;
@@ -71,13 +81,16 @@ enum nss_status _nss_plexdirect_gethostbyname2_r(const char *name, int af,
 
     struct host_data *data = (void *)(buffer + pad);
     data->aliases[0] = NULL;
-    data->addresses[0] = (char *)&data->addr;
-    data->addresses[1] = NULL;
-    result->h_length = af == AF_INET ? sizeof(struct in_addr) : sizeof(struct in6_addr);
-    memcpy(&data->addr, &addr, result->h_length);
-    result->h_name = memcpy(data->name, name, len);
+    char *next = (char *)(data->addresses + addrs.count + 1);
+    for (size_t i = 0; i < addrs.count; ++i) {
+        data->addresses[i] = memcpy(next, &addrs.values[i], size);
+        next += size;
+    }
+    data->addresses[addrs.count] = NULL;
+    result->h_name = memcpy(next, name, len);
     result->h_aliases = data->aliases;
     result->h_addrtype = af;
+    result->h_length = size;
     result->h_addr_list = data->addresses;
     return NSS_STATUS_SUCCESS;
 }
