@@ -2,8 +2,8 @@
 # Copyright (C) 2026-present Team CoreELEC (https://coreelec.org)
 
 PKG_NAME="harletty-bridge"
-PKG_VERSION="434420c0e2bd31d1bd230305fa21513b6ea35c78"
-PKG_SHA256="b4e59abee3ee638c6145fd5934089c091bc402696993dfb88f86adbe422e56ff"
+PKG_VERSION="df7ad5c289b3ad7659f7bf96ee9b268f0ed49fee"
+PKG_SHA256="7b2387ddac44c9ad4469618da7eda2c9b5a9cd0120649752aeac960daaae5cd5"
 # The sources are Apache-2.0, apart from the DTS decoder (dca), which ports
 # FFmpeg's and is LGPL-2.1-or-later, but the library links bridge_api, spdif
 # and sys from Omniphony, which are GPL-3.0-or-later, so the built bridge is
