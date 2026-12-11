@@ -2,8 +2,8 @@
 # Copyright (C) 2016-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="rsync"
-PKG_VERSION="3.2.7"
-PKG_SHA256="4e7d9d3f6ed10878c58c5fb724a67dacf4b6aac7340b13e488fb2dc41346f2bb"
+PKG_VERSION="3.5.1"
+PKG_SHA256="c55f9c9dc10fb8bec397b399a0fdded53cc9a2d8e30891bb0d63724d25c37bef"
 PKG_LICENSE="GPLv3"
 PKG_SITE="https://rsync.samba.org"
 PKG_URL="https://download.samba.org/pub/rsync/src/${PKG_NAME}-${PKG_VERSION}.tar.gz"
@@ -13,6 +13,7 @@ PKG_LONGDESC="A very fast method for bringing remote files into sync."
 PKG_BUILD_FLAGS="-sysroot"
 
 PKG_CONFIGURE_OPTS_HOST="--disable-md2man \
+                         --disable-idn \
                          --disable-ipv6 \
                          --disable-openssl \
                          --disable-xxhash \
@@ -25,6 +26,7 @@ PKG_CONFIGURE_OPTS_HOST="--disable-md2man \
 PKG_CONFIGURE_OPTS_TARGET="--disable-acl-support \
                            --disable-md5-asm \
                            --enable-openssl \
+                           --disable-idn \
                            --disable-lz4 \
                            --disable-md2man \
                            --disable-roll-simd \

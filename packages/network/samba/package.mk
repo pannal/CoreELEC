@@ -3,8 +3,8 @@
 # Copyright (C) 2017-present Team LibreELEC (https://libreelec.tv)
 
 PKG_NAME="samba"
-PKG_VERSION="4.24.7"
-PKG_SHA256="45b7747a47452eff2b2159a44cc63eb43690d339fd1069088e023a015fed06c7"
+PKG_VERSION="4.24.10"
+PKG_SHA256="73e4347dc8cda4614a883b62a8988b53acde4d208f3d7a008f31d847f7fe0071"
 PKG_LICENSE="GPLv3+"
 PKG_SITE="https://www.samba.org"
 PKG_URL="https://download.samba.org/pub/samba/stable/${PKG_NAME}-${PKG_VERSION}.tar.gz"
