@@ -7,6 +7,11 @@ setenv vout "1080p60hz"
 setenv frac_rate_policy "0"
 setenv native_4k_gui "0"
 
+# Ugoos AM6B+ (rev A/B, 2G/4G): wake on the UR02 remote's IR POWER key (NEC 0x8b74e619).
+# Skipped when remotewakeup is already in the u-boot env; a remotewakeup in config.ini overrides it.
+# The UR-01 POWER key also woke the box in one test with this value.
+if test "${remotewakeup}" = ""; then for am6b_dt in g12b_AM6b_a2g g12b_AM6b_a4g g12b_AM6b_b2g g12b_AM6b_b4g; do if test "${aml_dt}" = "${am6b_dt}"; then setenv remotewakeup "0x8b74e619"; fi; done; fi
+
 setenv rootopt "BOOT_IMAGE=kernel.img boot=LABEL=COREELEC disk=LABEL=STORAGE"
 if test "${ce_on_emmc}" = "yes"; then setenv rootopt "BOOT_IMAGE=kernel.img boot=LABEL=CE_FLASH disk=FOLDER=/dev/CE_STORAGE"; fi
 
