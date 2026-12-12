@@ -1,0 +1,25 @@
+From 1cc10455fa374208f8b2d4a5f69963b12f5a544c Mon Sep 17 00:00:00 2001
+From: Marvin Scholz <epirat07@gmail.com>
+Date: Tue, 17 Feb 2026 21:58:08 +0100
+Subject: [PATCH 15/15] avcodec/vc1: add break
+
+(cherry picked from upstream FFmpeg commit c790f4284f)
+---
+ libavcodec/vc1.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/libavcodec/vc1.c b/libavcodec/vc1.c
+index a611c5e..6806608 100644
+--- a/libavcodec/vc1.c
++++ b/libavcodec/vc1.c
+@@ -249,6 +249,7 @@ static int vop_dquant_decoding(VC1Context *v)
+                 v->halfpq = 0;
+                 return 0;
+             }
++            break;
+         default:
+             break; //Forbidden ?
+         }
+-- 
+2.47.3
+
