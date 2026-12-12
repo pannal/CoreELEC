@@ -1725,7 +1725,12 @@ class Health:
         if self.identity is not None and self.identity != adapter.identity:
             self.reset()
         self.identity = adapter.identity
-        if not adapter.link_ready():
+        try:
+            ready = adapter.link_ready()
+        except OSError:
+            # Carrier reads fail with EINVAL while the interface is administratively down.
+            ready = False
+        if not ready:
             self.reset()
             self.state = {'state': 'link_down'}
             return

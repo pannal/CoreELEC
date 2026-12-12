@@ -267,6 +267,7 @@ class TransactionTests(unittest.TestCase):
             status = worker.status()
         self.assertFalse(status['adapter']['gigabit_full'])
         self.assertFalse(status['adapter']['carrier'])
+        self.assertEqual(status['health'], {'state': 'link_down'})
         self.assertEqual(status['profile']['configured_index'], 4)
         self.assertIn('saved timing 4 was not used', status['application_error'])
         with mock.patch.object(service, 'boot_status'):
@@ -1798,6 +1799,15 @@ class HealthTests(unittest.TestCase):
         with mock.patch.object(adapter, 'link_ready', return_value=False):
             health.sample(adapter, 7)
         self.assertEqual(health.state['state'], 'link_down')
+
+    def test_admin_down_interface_reads_as_link_down_without_logging_errors(self):
+        adapter = FakeAdapter()
+        worker = service.Service(mock.Mock())
+        with mock.patch.object(adapter, 'link_ready', side_effect=OSError(22, 'Invalid argument')), \
+                self.assertNoLogs(service.log, 'ERROR'):
+            worker.sample_health(adapter)
+            worker.sample_health(adapter)
+        self.assertEqual(worker.health.state, {'state': 'link_down'})
 
     def test_verified_traffic_seeds_recent_health_but_reopen_invalidates_it(self):
         adapter = FakeAdapter()
