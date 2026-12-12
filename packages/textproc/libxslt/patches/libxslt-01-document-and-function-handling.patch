@@ -1,0 +1,137 @@
+Backport stylesheet document and function handling fixes to 1.1.43
+for compatibility with libxml2 2.13.
+
+CVE-2025-7424   GNOME/libxslt f6f7f59998c0642b395ba07e5a30e68866df277d
+CVE-2025-11731  GNOME/libxslt fe508f201efb9ea37bfbe95413b8b28251497de3
+
+Include the Chromium fixes for attribute text ownership (CVE-2026-9947),
+invalid base URIs (CVE-2026-87636) and the pattern cache (CVE-2026-125350).
+https://github.com/alpinelinux/aports/tree/c635cdced846f4adf5c414ff5a991d19153783eb/main/libxslt
+
+--- a/libexslt/functions.c
++++ b/libexslt/functions.c
+@@ -617,8 +617,13 @@ exsltFuncResultComp (xsltStylesheetPtr s
+      * instanciation of a func:result element.
+      */
+     for (test = inst->parent; test != NULL; test = test->parent) {
+-	if (IS_XSLT_ELEM(test) &&
+-	    IS_XSLT_NAME(test, "stylesheet")) {
++	if (/* Traversal has reached the top-level document without
++         * finding a func:function ancestor. */
++        (test != NULL && test->type == XML_DOCUMENT_NODE) ||
++        /* Traversal reached a stylesheet-namespace node,
++         * and has left the function namespace. */
++        (IS_XSLT_ELEM(test) &&
++         IS_XSLT_NAME(test, "stylesheet"))) {
+ 	    xsltGenericError(xsltGenericErrorContext,
+ 			     "func:result element not a descendant "
+ 			     "of a func:function\n");
+--- a/libxslt/attributes.c
++++ b/libxslt/attributes.c
+@@ -1036,7 +1036,8 @@ xsltAttribute(xsltTransformContextPtr ct
+ 	*/
+ 	if (ctxt->internalized &&
+ 	    (ctxt->insert->doc != NULL) &&
+-	    (ctxt->insert->doc->dict == ctxt->dict))
++	    (ctxt->insert->doc->dict == ctxt->dict) &&
++	    xmlDictOwns(ctxt->dict, inst->children->content))
+ 	{
+ 	    copyTxt = xmlNewText(NULL);
+ 	    if (copyTxt == NULL) /* TODO: report error */
+--- a/libxslt/functions.c
++++ b/libxslt/functions.c
+@@ -34,6 +34,7 @@
+ #include "numbersInternals.h"
+ #include "keys.h"
+ #include "documents.h"
++#include "transformInternals.h"
+ 
+ #ifdef WITH_XSLT_DEBUG
+ #define WITH_XSLT_DEBUG_FUNCTION
+@@ -125,7 +126,20 @@ xsltDocumentFunctionLoadDocument(xmlXPat
+ 	    /*
+ 	    * This selects the stylesheet's doc itself.
+ 	    */
+-	    doc = tctxt->style->doc;
++	    doc = xmlCopyDoc(tctxt->style->doc, 1);
++	    if (doc == NULL) {
++		xsltTransformError(tctxt, NULL, NULL,
++		    "document() : failed to copy style doc\n");
++		goto out_fragment;
++	    }
++	    xsltCleanupSourceDoc(doc); /* Remove psvi fields. */
++	    idoc = xsltNewDocument(tctxt, doc);
++	    if (idoc == NULL) {
++		xsltTransformError(tctxt, NULL, NULL,
++		    "document() : failed to create xsltDocument\n");
++		xmlFreeDoc(doc);
++		goto out_fragment;
++	    }
+ 	} else {
+             goto out_fragment;
+ 	}
+@@ -323,14 +337,7 @@ xsltDocumentFunction(xmlXPathParserConte
+         if (base != NULL)
+             xmlFree(base);
+         if (URI == NULL) {
+-            if ((tctxt != NULL) && (tctxt->style != NULL) &&
+-                (tctxt->style->doc != NULL) &&
+-                (xmlStrEqual(URI, tctxt->style->doc->URL))) {
+-                /* This selects the stylesheet's doc itself. */
+-                valuePush(ctxt, xmlXPathNewNodeSet((xmlNodePtr) tctxt->style->doc));
+-            } else {
+-                valuePush(ctxt, xmlXPathNewNodeSet(NULL));
+-            }
++            valuePush(ctxt, xmlXPathNewNodeSet(NULL));
+         } else {
+ 	    xsltDocumentFunctionLoadDocument(ctxt, URI, fragment);
+ 	    xmlFree(URI);
+--- a/libxslt/pattern.c
++++ b/libxslt/pattern.c
+@@ -581,6 +581,15 @@ xsltTestCompMatchDirect(xsltTransformCon
+ 	    nocache = 1;
+ 
+ 	if (nocache == 0) {
++	    /*
++	     * xmlXPathEval can re-enter this function for the same cache
++	     * slot, e.g. through a lazily evaluated global variable whose
++	     * value runs xsl:number. The nested call may free or replace
++	     * the cached object, so re-read it instead of using the value
++	     * read before the evaluation.
++	     */
++	    list = (xmlXPathObjectPtr)
++		XSLT_RUNTIME_EXTRA_LST(ctxt, sel->lenExtra);
+ 	    if (list != NULL)
+ 		xmlXPathFreeObject(list);
+ 	    list = newlist;
+--- a/libxslt/transform.c
++++ b/libxslt/transform.c
+@@ -43,6 +43,7 @@
+ #include "xsltlocale.h"
+ #include "pattern.h"
+ #include "transform.h"
++#include "transformInternals.h"
+ #include "variables.h"
+ #include "numbersInternals.h"
+ #include "namespaces.h"
+@@ -5757,7 +5758,7 @@ xsltCountKeys(xsltTransformContextPtr ct
+  *
+  * Resets source node flags and ids stored in 'psvi' member.
+  */
+-static void
++void
+ xsltCleanupSourceDoc(xmlDocPtr doc) {
+     xmlNodePtr cur = (xmlNodePtr) doc;
+     void **psviPtr;
+--- /dev/null
++++ b/libxslt/transformInternals.h
+@@ -0,0 +1,9 @@
++/*
++ * Summary: set of internal interfaces for the XSLT engine transformation part.
++ *
++ * Copy: See Copyright for the status of this software.
++ *
++ * Author: David Kilzer <ddkilzer@apple.com>
++ */
++
++void xsltCleanupSourceDoc(xmlDocPtr doc);

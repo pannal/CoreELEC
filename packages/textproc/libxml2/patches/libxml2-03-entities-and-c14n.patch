@@ -1,0 +1,95 @@
+Pass userData to SAX text callbacks, copy entity children and fix
+canonicalization attribute handling.
+
+CVE-2026-6732    226b560837b9 (adapted to the 2.13 CDATA condition)
+xmlCopyEntity    52397a02a627
+C14N             a97e0d5ed17f 495c9451c541
+
+Based on Alpine 3.21 libxml2 2.13.9-r2, runtime changes only.
+https://github.com/alpinelinux/aports/tree/c635cdced846f4adf5c414ff5a991d19153783eb/main/libxml2
+
+--- a/parser.c
++++ b/parser.c
+@@ -7487,10 +7487,10 @@ xmlParseReference(xmlParserCtxtPtr ctxt)
+             if ((cur->type == XML_TEXT_NODE) ||
+                 (ctxt->sax->cdataBlock == NULL)) {
+                 if (ctxt->sax->characters != NULL)
+-                    ctxt->sax->characters(ctxt, cur->content, len);
++                    ctxt->sax->characters(ctxt->userData, cur->content, len);
+             } else {
+                 if (ctxt->sax->cdataBlock != NULL)
+-                    ctxt->sax->cdataBlock(ctxt, cur->content, len);
++                    ctxt->sax->cdataBlock(ctxt->userData, cur->content, len);
+             }
+ 
+             cur = cur->next;
+@@ -7510,10 +7510,12 @@ xmlParseReference(xmlParserCtxtPtr ctxt)
+                 if ((cur->type == XML_TEXT_NODE) ||
+                     (ctxt->sax->cdataBlock == NULL)) {
+                     if (ctxt->sax->characters != NULL)
+-                        ctxt->sax->characters(ctxt, cur->content, len);
++                        ctxt->sax->characters(ctxt->userData, cur->content,
++                                              len);
+                 } else {
+                     if (ctxt->sax->cdataBlock != NULL)
+-                        ctxt->sax->cdataBlock(ctxt, cur->content, len);
++                        ctxt->sax->cdataBlock(ctxt->userData, cur->content,
++                                              len);
+                 }
+ 
+                 break;
+--- a/entities.c
++++ b/entities.c
+@@ -28,6 +28,7 @@
+ 
+ #include "private/entities.h"
+ #include "private/error.h"
++#include "private/tree.h"
+ 
+ /*
+  * The XML predefined entities.
+@@ -901,6 +902,14 @@ xmlCopyEntity(void *payload, const xmlCh
+         if (cur->URI == NULL)
+             goto error;
+     }
++    /* Handle XML_TEXT_NODE children for XML_ENTITY_DECL */
++    if (ent->children != NULL) {
++        cur->children = xmlStaticCopyNodeList(ent->children, cur->doc, (xmlNodePtr)cur);
++        /* Update last pointers */
++        cur->last = cur->children;
++        while (cur->last && cur->last->next) cur->last = cur->last->next;
++    }
++
+     return(cur);
+ 
+ error:
+--- a/c14n.c
++++ b/c14n.c
+@@ -1047,16 +1047,13 @@ xmlC14NFixupBaseAttr(xmlC14NCtxPtr ctx,
+             to ensure that we are forced to go "up" all the time */
+             tmp_str_len = xmlStrlen(tmp_str);
+             if(tmp_str_len > 1 && tmp_str[tmp_str_len - 2] == '.') {
+-                tmp_str2 = xmlStrcat(tmp_str, BAD_CAST "/");
+-                if(tmp_str2 == NULL) {
+-                    xmlFree(tmp_str);
++                tmp_str = xmlStrcat(tmp_str, BAD_CAST "/");
++                if(tmp_str == NULL) {
+                     xmlFree(res);
+ 
+                     xmlC14NErrMemory(ctx);
+                     return (NULL);
+                 }
+-
+-                tmp_str = tmp_str2;
+             }
+ 
+             /* build uri */
+@@ -1201,7 +1198,7 @@ xmlC14NProcessAttrsAxis(xmlC14NCtxPtr ct
+              * visible!
+              */
+             tmp = cur->parent;
+-            while (tmp != NULL) {
++            while (tmp != NULL && tmp->type == XML_ELEMENT_NODE) {
+                 attr = tmp->properties;
+                 while (attr != NULL) {
+                     if (xmlC14NIsXmlAttr(attr) != 0) {
