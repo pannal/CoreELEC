@@ -52,6 +52,8 @@ struct BLURAY {
   std::deque<int> events;
 };
 Clip first,second;
+using NAV_CLIP = Clip;
+[[maybe_unused]] static void _gc_clip_end(BLURAY*, const NAV_CLIP*, const NAV_CLIP*) {}
 static Clip* nav_next_clip(void*,Clip* c) {return c==&first?&second:nullptr;}
 static void _queue_event(BLURAY* bd,int event,unsigned) {bd->events.push_back(event);}
 static int _open_m2ts(BLURAY* bd,BD_STREAM* st) {
