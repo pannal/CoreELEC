@@ -82,4 +82,9 @@ if [ -d "${USER_FIRMWARE_DIR}" ] && [ -n "$(ls ${USER_FIRMWARE_DIR})" ] ; then
   fi
 fi
 
+# Prepare module options before udev coldplug, while no radio exists yet.
+if [ -x /usr/lib/iw/setregdomain ]; then
+  /usr/lib/iw/setregdomain --prepare
+fi
+
 log "done"
