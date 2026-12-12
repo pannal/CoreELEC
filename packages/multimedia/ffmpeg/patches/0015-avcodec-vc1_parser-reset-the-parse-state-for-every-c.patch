@@ -1,0 +1,61 @@
+From e9530f6b696262403d05fe898ed3f64335945b09 Mon Sep 17 00:00:00 2001
+From: Fredrik Mellbin <fredrik.mellbin@gmail.com>
+Date: Wed, 28 Oct 2026 15:58:05 +0100
+Subject: [PATCH 14/15] avcodec/vc1_parser: reset the parse state for every
+ complete frame
+
+With complete frames, a short header (skipped frame) was left pending and
+trailing zeros could fake a start code, giving wrong picture types.
+
+Fixes #25565.
+
+Assisted-by: Fairy
+Signed-off-by: Baptiste Coudurier <baptiste.coudurier@gmail.com>
+
+[p3i backport: only the libavcodec/vc1_parser.c change is carried. The FATE
+ test hunks (tests/api/*, tests/fate/api.mak, tests/ref/fate/api-vc1-parser)
+ are dropped because tests/ is not part of the 8.1.3 release tarball.]
+(cherry picked from upstream FFmpeg commit 50276fac71)
+---
+ libavcodec/vc1_parser.c | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/libavcodec/vc1_parser.c b/libavcodec/vc1_parser.c
+index 224ff3e..4a4eb83 100644
+--- a/libavcodec/vc1_parser.c
++++ b/libavcodec/vc1_parser.c
+@@ -169,6 +169,14 @@ static int vc1_parse(AVCodecParserContext *s,
+     int next = END_NOT_FOUND;
+     int i = vpc->bytes_to_skip;
+ 
++    if (s->flags & PARSER_FLAG_COMPLETE_FRAMES) {
++        /* Each call is a whole frame: scan it from its own start code */
++        unesc_index          = 0;
++        search_state         = NO_MATCH;
++        vpc->prev_start_code = 0;
++        i                    = 0;
++    }
++
+     if (!vpc->extradata_parsed) {
+         vpc->extradata_parsed = 1;
+         vc1_parse_extradata(s, avctx);
+@@ -205,12 +213,14 @@ static int vc1_parse(AVCodecParserContext *s,
+             }
+         }
+         if ((s->flags & PARSER_FLAG_COMPLETE_FRAMES) &&
+-                unesc_index >= UNESCAPED_THRESHOLD &&
++                (unesc_index >= UNESCAPED_THRESHOLD || i == buf_size) &&
+                 vpc->prev_start_code == (VC1_CODE_FRAME & 0xFF))
+         {
+             // No need to keep scanning the rest of the buffer for
+             // start codes if we know it contains a complete frame and
+-            // we've already unescaped all we need of the frame header
++            // we've already unescaped all we need of the frame header,
++            // or the frame ended first, as a skipped frame does
++            memset(unesc_buffer + unesc_index, 0, UNESCAPED_THRESHOLD - unesc_index);
+             vc1_extract_header(s, avctx, unesc_buffer, unesc_index);
+             unesc_index = 0;
+             break;
+-- 
+2.47.3
+
