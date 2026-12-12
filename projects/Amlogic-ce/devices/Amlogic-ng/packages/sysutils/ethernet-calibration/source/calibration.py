@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Native calibration policy; hardware writes use the versioned driver ABI."""
 
+import errno
 import ipaddress
 import json
 import logging
@@ -1725,7 +1726,14 @@ class Health:
         if self.identity is not None and self.identity != adapter.identity:
             self.reset()
         self.identity = adapter.identity
-        if not adapter.link_ready():
+        try:
+            ready = adapter.link_ready()
+        except OSError as error:
+            # Carrier reads fail with EINVAL while the interface is administratively down.
+            if error.errno != errno.EINVAL:
+                raise
+            ready = False
+        if not ready:
             self.reset()
             self.state = {'state': 'link_down'}
             return
