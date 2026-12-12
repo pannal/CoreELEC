@@ -1809,6 +1809,15 @@ class HealthTests(unittest.TestCase):
             worker.sample_health(adapter)
         self.assertEqual(worker.health.state, {'state': 'link_down'})
 
+    def test_unexpected_link_read_error_still_reports_unknown_with_cause(self):
+        adapter = FakeAdapter()
+        worker = service.Service(mock.Mock())
+        with mock.patch.object(adapter, 'link_ready', side_effect=OSError(5, 'Input/output error')), \
+                self.assertLogs(service.log, 'ERROR'):
+            worker.sample_health(adapter)
+        self.assertEqual(worker.health.state['state'], 'unknown')
+        self.assertIn('Input/output error', worker.health.state['error'])
+
     def test_verified_traffic_seeds_recent_health_but_reopen_invalidates_it(self):
         adapter = FakeAdapter()
         before = dict(adapter.counters(), generation=1)
