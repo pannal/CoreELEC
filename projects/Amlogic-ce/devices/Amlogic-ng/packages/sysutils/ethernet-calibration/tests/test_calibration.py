@@ -33,7 +33,7 @@ def public_profile(index=29, identity=None):
 
 
 def https_evidence(payload=cal.PUBLIC_PAYLOAD, seconds=20):
-    return {'backend': cal.LEGACY_HTTPS_BACKEND, 'endpoint': cal.LEGACY_HTTPS_ENDPOINT,
+    return {'backend': cal.LEGACY_HTTPS_BACKEND, 'endpoint': cal.HTTPS_ENDPOINT,
             'tls_verified': True, 'tls_version': 'TLSv1.3', 'certificate_sha256': 'a'*64,
             'http_status': 200, 'requested_bytes': payload, 'framing': 'content_length',
             'declared_bytes': payload, 'pacing': 'application_read', 'pacing_bps': cal.PUBLIC_RATE,
@@ -1397,8 +1397,153 @@ class PublicDiagnosticTests(unittest.TestCase):
         self.assertIsInstance(self.worker.job, cal.DiagnosticJob)
 
 
+class HTTPSPolicyTests(unittest.TestCase):
+    run_job = PublicRepairTests.run_job
+
+    def setUp(self):
+        PublicRepairTests.setUp(self)
+        self.job = cal.PublicRepairJob(self.adapter, self.store, None, None, True,
+                                      self.worker.update, backend=cal.HTTPS_BACKEND)
+        self.job.address = '1.1.1.1'
+        self.job.source = self.adapter.address()
+
+    def measurement(self, seconds=20):
+        result = PublicRepairTests.measurement(self, seconds)
+        transport = https_evidence(result['bytes'], seconds)
+        transport['backend'] = cal.HTTPS_BACKEND
+        self.job.last_measurement['transport'] = transport
+        return result
+
+    def test_shared_search_reapply_save_and_lan_history_for_https(self):
+        self.store.replace('previous', self.original)
+        self.bad = {0}
+        self.run_job()
+        saved = self.store.load()
+        self.assertEqual(saved['schema'], 4)
+        self.assertEqual(saved['traffic_backend'], cal.HTTPS_BACKEND)
+        self.assertEqual(cal.validate_profile(saved, self.adapter.identity), 1)
+        self.assertEqual(self.store.load('previous'), self.original)
+        self.assertEqual(self.worker.result['phase'], 'public_complete')
+        self.assertFalse(self.adapter.lease)
+        self.assertFalse(self.worker.result['gigabit_verified'])
+        self.assertEqual(self.worker.health.state['state'], 'insufficient_traffic')
+
+    def test_service_failure_and_cancel_do_not_reject_timings_or_change_slots(self):
+        for error in (cal.CalibrationError('HTTPS server refused/status 429'),
+                      cal.CalibrationError('TLS certificate verification failed'), cal.Cancelled()):
+            with self.subTest(error=error):
+                self.setUp()
+                before = slot_bytes(self.store)
+                self.failure = error
+                self.run_job()
+                self.assertEqual(slot_bytes(self.store), before)
+                self.assertEqual(self.adapter.index, 30)
+                self.assertFalse(self.adapter.lease)
+                self.assertNotIn('accept', self.adapter.commands)
+
+    def test_https_accept_failure_rolls_back_both_slots_and_runtime(self):
+        before = slot_bytes(self.store)
+        original_write = self.adapter.write
+        def write(command):
+            if command == 'accept':
+                raise cal.CalibrationError('accept refused')
+            original_write(command)
+        with mock.patch.object(self.adapter, 'write', side_effect=write):
+            self.run_job()
+        self.assertEqual(slot_bytes(self.store), before)
+        self.assertEqual(self.adapter.index, 30)
+        self.assertFalse(self.adapter.lease)
+
+    def test_insufficient_or_buffered_only_transport_cannot_save(self):
+        original = self.measurement
+        def measure(seconds=20):
+            result = original(seconds)
+            if self.adapter.lease and seconds == 20:
+                self.job.last_measurement['transport']['tcp_progress_seconds'] = 1
+            return result
+        before = slot_bytes(self.store)
+        with mock.patch.object(self, 'measurement', side_effect=measure):
+            self.run_job()
+        self.assertEqual(slot_bytes(self.store), before)
+        self.assertNotIn('accept', self.adapter.commands)
+
+    def test_start_source_requires_consent_and_rejects_arbitrary_urls(self):
+        for extra in ({'consent': False}, {'url': 'https://example.org/file'},
+                      {'address': '1.1.1.1'}, {'port': 80}, {'preset': 'other'},
+                      {'backend': 'librespeed'}, {'public': False}):
+            request = {'version': 1, 'action': 'start', 'public': True,
+                       'consent': True, 'backend': cal.HTTPS_BACKEND}
+            request.update(extra)
+            with self.subTest(extra=extra), \
+                    mock.patch.object(service, 'adapters', return_value=[self.adapter]), \
+                    mock.patch.object(service.threading, 'Thread') as thread:
+                with self.assertRaises(cal.CalibrationError):
+                    self.worker.request(request)
+                thread.assert_not_called()
+        with mock.patch.object(service, 'adapters', return_value=[self.adapter]), \
+                mock.patch.object(service.threading, 'Thread'):
+            self.worker.request({'version': 1, 'action': 'start', 'public': True,
+                                 'consent': True, 'backend': cal.HTTPS_BACKEND})
+        self.assertEqual(self.worker.job.backend, cal.HTTPS_BACKEND)
+        self.assertIsNone(self.worker.job.address)
+
+    def test_shared_aggregate_and_deadline_reservations_are_not_refunded(self):
+        self.job.reserved_bytes = cal.PUBLIC_REPAIR_MAX_BYTES-cal.PUBLIC_PAYLOAD
+        self.job.reserve(20)
+        with self.assertRaises(cal.CalibrationError):
+            self.job.reserve(3)
+        self.job.reserved_bytes = 0
+        self.job.deadline = cal.time.monotonic()+39
+        with self.assertRaises(cal.CalibrationError):
+            self.job.reserve(40, attempts=2)
+
+    def test_dns_is_pinned_before_timing_changes_and_requires_a_public_route(self):
+        with mock.patch('https_receive.run_command', return_value='1.1.1.1 8.8.8.8') as dns, \
+                mock.patch.object(cal, 'adapters', return_value=[self.adapter]), \
+                mock.patch.object(self.job, 'route', return_value='1.1.1.1 dev wlan0'):
+            with self.assertRaisesRegex(cal.CalibrationError, 'onboard adapter'):
+                self.job.prepare()
+        dns.assert_called_once()
+        self.assertEqual(dns.call_args.args[0][-1], 'speed.cloudflare.com')
+        self.assertEqual((self.job.address, self.job.port), ('1.1.1.1', 443))
+        self.assertEqual(self.adapter.commands, [])
+
+    def test_invalid_dns_and_cancel_do_not_start_tests(self):
+        from https_receive import resolve_server
+        for result in ('', 'invalid', '127.0.0.1', '1.1.1.1 192.168.1.1', '224.0.0.1'):
+            with self.subTest(result=result), mock.patch('https_receive.run_command', return_value=result):
+                with self.assertRaises(cal.Inconclusive):
+                    resolve_server(self.job.cancel, self.job.deadline)
+        with mock.patch('https_receive.run_command') as lookup:
+            with self.assertRaises(cal.Inconclusive):
+                resolve_server(self.job.cancel, cal.time.monotonic() - 1)
+            self.job.cancel.set()
+            with self.assertRaises(cal.Cancelled):
+                resolve_server(self.job.cancel, self.job.deadline)
+        lookup.assert_not_called()
+
+    def test_clean_or_buffered_initial_download_leaves_timing_untouched(self):
+        original = slot_bytes(self.store)
+        before = self.adapter.counters()
+        after = dict(before, rx_bytes=cal.PUBLIC_PAYLOAD)
+        for seconds, expected in ((20, 'no_errors'), (1, 'inconclusive')):
+            receiver = mock.Mock(received=cal.PUBLIC_PAYLOAD, evidence=https_evidence(seconds=seconds))
+            receiver.run.return_value = 20
+            with self.subTest(seconds=seconds), \
+                    mock.patch('https_receive.resolve_server', return_value='1.1.1.1'), \
+                    mock.patch.object(cal, 'adapters', return_value=[self.adapter]), \
+                    mock.patch.object(self.job, 'route', return_value='1.1.1.1 dev eth0'), \
+                    mock.patch('https_receive.HTTPSReceiver', return_value=receiver), \
+                    mock.patch.object(self.adapter, 'counters', side_effect=[before, after]):
+                self.worker.run_job(self.job)
+                self.assertEqual(self.worker.result['diagnostic']['state'], expected)
+                receiver.run.assert_called_once()
+                self.assertEqual(slot_bytes(self.store), original)
+                self.assertEqual(self.adapter.commands, [])
+
+
 class LegacyHTTPSProfileTests(unittest.TestCase):
-    """Profiles saved by the removed HTTPS backend must keep working."""
+    """Profiles saved by the experimental HTTPS backend must keep working."""
 
     def setUp(self):
         PublicRepairTests.setUp(self)

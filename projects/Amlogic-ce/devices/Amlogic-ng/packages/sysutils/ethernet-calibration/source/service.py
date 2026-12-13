@@ -13,8 +13,9 @@ import struct
 import threading
 import time
 
-from calibration import (CalibrationError, Cancelled, CRCError, DiagnosticJob, Health, Inconclusive, Job, ProfileStore, PublicRepairJob,
-                         SHARE_BACKEND, SHARE_KIND, ShareJob, adapters, endpoint, validate_profile)
+from calibration import (CalibrationError, Cancelled, CRCError, DiagnosticJob, Health, HTTPS_BACKEND,
+                         Inconclusive, Job, ProfileStore, PublicRepairJob, SHARE_BACKEND, SHARE_KIND,
+                         ShareJob, adapters, endpoint, validate_profile)
 
 SOCKET_PATH = Path('/run/ethernet-calibration/control')
 BOOT_STATUS = Path('/run/ethernet-calibration-boot.json')
@@ -312,15 +313,18 @@ class Service:
                         raise CalibrationError('Invalid share address') from error
                     if parsed.is_unspecified or parsed.is_loopback or parsed.is_multicast:
                         raise CalibrationError('Invalid share address')
-            elif backend != 'iperf3':
-                raise CalibrationError('Unsupported traffic backend')
-            else:
+                self.job = ShareJob(adapter, self.store, share_address, self.update)
+            elif backend == HTTPS_BACKEND:
+                if not public or not consent or set(request) - {'version', 'action', 'backend', 'public', 'consent'}:
+                    raise CalibrationError('Automatic calibration requires consent and a fixed HTTPS source')
+                self.job = PublicRepairJob(adapter, self.store, None, None, True, self.update,
+                                           backend=HTTPS_BACKEND)
+            elif backend == 'iperf3':
                 address, port = endpoint(request.get('address'), request.get('port'), public, consent)
-            if backend == SHARE_BACKEND:
-                self.job = ShareJob(adapter, self.store, request.get('address'), self.update)
-            else:
                 job_type = PublicRepairJob if public else Job
                 self.job = job_type(adapter, self.store, address, port, public, self.update)
+            else:
+                raise CalibrationError('Unsupported traffic backend')
             self.health.reset()
             self.current_adapter = adapter
             self.operation_started = time.monotonic()

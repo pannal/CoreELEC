@@ -35,9 +35,10 @@ PUBLIC_PAYLOAD = 25_000_000
 PUBLIC_MAX_BYTES = 32 * 1024 ** 2
 PUBLIC_REPAIR_MAX_BYTES = 256 * 1024 ** 2
 PUBLIC_REPAIR_MAX_SECONDS = 1200
-# Removed experimental backend; profiles it saved remain valid and are applied at boot.
+HTTPS_BACKEND = 'cloudflare_https'
+HTTPS_HOST = 'speed.cloudflare.com'
 LEGACY_HTTPS_BACKEND = 'cloudflare_https_experimental'
-LEGACY_HTTPS_ENDPOINT = 'https://speed.cloudflare.com/__down'
+HTTPS_ENDPOINT = f'https://{HTTPS_HOST}/__down'
 SHARE_BACKEND = 'share'
 SHARE_KIND = 'share_receive_checked'
 MIN_SHARE_BPS = 200_000_000
@@ -348,7 +349,7 @@ def validate_public_profile(profile):
         if not isinstance(rounds, list) or len(rounds) != 2:
             raise ValueError('Two public verification rounds are required')
         https = profile['schema'] == 4
-        if https and profile.get('traffic_backend') != LEGACY_HTTPS_BACKEND:
+        if https and profile.get('traffic_backend') not in (HTTPS_BACKEND, LEGACY_HTTPS_BACKEND):
             raise ValueError('Unsupported HTTPS profile backend')
         if https and (type(profile.get('verified_at')) not in (int, float) or
                       not math.isfinite(profile['verified_at']) or profile['verified_at'] <= 0):
@@ -371,8 +372,8 @@ def validate_public_profile(profile):
                     type(evidence['generation']) is not int or evidence['generation'] < 0):
                 raise ValueError('Public verification criteria were not met')
             if https:
-                if (evidence.get('backend') != LEGACY_HTTPS_BACKEND or
-                        evidence.get('endpoint') != LEGACY_HTTPS_ENDPOINT or
+                if (evidence.get('backend') != profile['traffic_backend'] or
+                        evidence.get('endpoint') != HTTPS_ENDPOINT or
                         evidence.get('tls_verified') is not True or
                         evidence.get('tls_version') not in ('TLSv1.2', 'TLSv1.3') or
                         not isinstance(evidence.get('certificate_sha256'), str) or
@@ -658,9 +659,14 @@ class Job:
         self.adapter = adapter
         self.store = store
         self.backend = backend
-        if backend != 'iperf3':
+        if backend == HTTPS_BACKEND:
+            if not public or address is not None or port is not None:
+                raise CalibrationError('Automatic calibration uses a fixed public endpoint')
+            self.address, self.port = None, 443
+        elif backend == 'iperf3':
+            self.address, self.port = endpoint(address, port, public, public)
+        else:
             raise CalibrationError('Unsupported traffic backend')
-        self.address, self.port = endpoint(address, port, public, public)
         self.public = public
         self.notify = update
         self.progress = {'phase': 'starting'}
@@ -684,7 +690,7 @@ class Job:
         else:
             self.progress.update(result)
         self.progress['elapsed_seconds'] = time.monotonic() - self.operation_started
-        self.progress['server'] = self.address
+        self.progress['server'] = HTTPS_HOST if self.backend == HTTPS_BACKEND else self.address
         self.notify(dict(self.progress))
 
     def wait_ready(self, poll=None, require_address=True):
@@ -1406,6 +1412,9 @@ class DiagnosticJob(Job):
     attempt_payload = PUBLIC_PAYLOAD
 
     def receiver(self, source):
+        if self.backend == HTTPS_BACKEND:
+            from https_receive import HTTPSReceiver
+            return HTTPSReceiver(self, source)
         return DiagnosticReceiver(self, source)
 
     def route(self):
@@ -1435,6 +1444,10 @@ class DiagnosticJob(Job):
             raise CalibrationError('Selected onboard link/address changed')
 
     def prepare(self):
+        if self.backend == HTTPS_BACKEND:
+            from https_receive import resolve_server
+            self.update({'phase': 'resolving'})
+            self.address = resolve_server(self.cancel, self.deadline)
         self.source = self.adapter.address()
         if self.address in [item.address() for item in adapters()]:
             raise CalibrationError('The test server must be another machine')
@@ -1479,6 +1492,15 @@ class DiagnosticJob(Job):
             PUBLIC_RATE * .8 <= rate <= PUBLIC_RATE * 1.2) else 'inconclusive')
         self.last_measurement = {'before': self.before, 'after': after, 'started': started,
                                  'ended': time.monotonic(), 'evidence': {'seconds': duration}}
+        if self.backend == HTTPS_BACKEND and state == 'no_errors':
+            # Paced reads alone could drain data buffered earlier in the test.
+            transport = receiver.evidence
+            if (not transport or receiver.received != self.attempt_payload or
+                    not seconds * .9 <= transport['tcp_progress_seconds'] <= seconds * 1.05 or
+                    transport['tcp_unique_received_bytes'] < receiver.received * .9):
+                state = 'inconclusive'
+            else:
+                self.last_measurement['transport'] = transport
         return {
             'state': state, 'bytes': receiver.received, 'seconds': duration,
             'rate_bps': rate, 'crc_delta': errors, 'gigabit_verified': False, 'saved': False,
@@ -1601,6 +1623,9 @@ class PublicRepairJob(DiagnosticJob):
                 'crc_delta': 0, 'rx_bytes': observation['after']['rx_bytes'] - observation['before']['rx_bytes'],
                 'source': self.source, 'interface': self.adapter.name, 'index': index,
                 'generation': cap['generation']}
+        if self.backend == HTTPS_BACKEND:
+            evidence['application_bps'] = evidence.pop('bps')
+            evidence.update(observation['transport'])
         return evidence
 
     def run(self):
@@ -1676,6 +1701,8 @@ class PublicRepairJob(DiagnosticJob):
                 profile = {'schema': 2, 'kind': 'public_error_checked',
                            'identity': self.adapter.identity, 'index': index,
                            'verified_at': int(time.time()), 'verification': {'rounds': rounds}}
+                if self.backend == HTTPS_BACKEND:
+                    profile.update(schema=4, traffic_backend=HTTPS_BACKEND)
                 self.update({'phase': 'saving', 'candidate': index})
                 self.lease_stop.set()
                 lease.join()

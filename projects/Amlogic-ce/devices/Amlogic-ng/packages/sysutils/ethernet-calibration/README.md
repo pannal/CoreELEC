@@ -1,9 +1,9 @@
 # Native Ethernet calibration
 
-This package backs **Settings > CoreELEC > Network > Calibrate Ethernet**.
+This package backs **Settings > CoreELEC > Network > Fix Ethernet**.
 Initial support is the verified AM6B+ onboard G12B/RTL8211F combination.
 Network shows Ethernet health, one compact Ethernet timing row, and the
-Calibrate Ethernet action. Timing distinguishes factory (raw -1, effective index
+Fix Ethernet action. Timing distinguishes factory (raw -1, effective index
 0), applied versus saved indices, temporary settings, pending and failure.
 Focused timing help describes saved evidence, including manual/unverified and
 public/no-gigabit limits. Neither saved timing nor manual entry implies health.
@@ -18,10 +18,37 @@ rolls back both raw profile slots and runtime timing; existing verified LAN
 history is retained. Restore understands previous schema 1-5 profiles.
 There is no universal recommended value or silent preset of index 30.
 
-## Fix Ethernet (network share)
+## Fix Ethernet automatically (internet)
 
-**Fix Ethernet** is the one-tap path for normal users. The settings add-on
-reads a large video from the user's own SMB/NFS share through Kodi's VFS
+The first menu choice checks the current timing with a 25 MB HTTPS download
+from Cloudflare. The packet-error prompt opens the same menu after the
+settings PIN check. Opening the menu, booting and checking status generate
+no test traffic. Start requires confirmation that Cloudflare sees the public
+IP address and that the job may request up to 256 MiB of test data. The
+service accepts only a fixed source with explicit consent.
+
+```json
+{"version": 1, "action": "start", "backend": "cloudflare_https", "public": true, "consent": true}
+```
+
+The service resolves `speed.cloudflare.com` once per job, pins one public IPv4
+address and binds each connection to the onboard interface and source address.
+It verifies the TLS certificate and hostname, requests `/__down?bytes=N` and
+rejects redirects, unexpected payloads and incomplete responses. A failed
+lookup or unavailable endpoint leaves the network share and iPerf3 options
+available. No other traffic source is contacted automatically.
+
+The public repair policy below applies to HTTPS and public iPerf3. Only a
+hardware CRC increase triggers a search. HTTPS requests 3.75 MB per short
+screen and 25 MB per full check. Reads are paced at 10 Mbps. The service
+also checks Linux TCP receive counters for sustained traffic, so draining
+a local buffer alone cannot pass. The payload budget excludes network
+overhead and retransmissions. The result does not certify gigabit speed.
+
+## Test with a movie on your network
+
+The settings add-on reads a large video from the user's own SMB/NFS share
+through Kodi's VFS
 (read-only, with Kodi's saved credentials) and reports the running byte count
 to the service with the `traffic` action. The service never sees the path or
 credentials; it owns timing changes, the rollback lease and the onboard stmmac
@@ -62,18 +89,15 @@ onboard adapter before `begin`, so a stopped server fails immediately with
 Use a known-good cable and gigabit switch, and preferably a wired LAN machine
 running `iperf3 -s` (TCP port 5201 by default). Enter that machine's IPv4 address
 and port in the dialog. LAN calibration verifies gigabit upload and download.
-The public-server option can repair corrupt timing without a local server,
-but its saved result is explicitly **packet checks passed; gigabit speed not measured**.
-Enter the public iPerf3 server's IPv4 address and port; there is no built-in
-server list. An internet (global) address requires the public option and explicit
-consent; a LAN address always runs the full LAN calibration.
+Entering a public iPerf3 server's IPv4 address and port requires consent
+and uses the same packet checks as the automatic option. There is no built-in
+server list. A LAN address always runs the full LAN calibration.
 Internet congestion can make public verification inconclusive.
 
-Earlier versions also offered an experimental Cloudflare HTTPS source and could
-save schema 4 `public_error_checked` profiles with
-`traffic_backend: cloudflare_https_experimental`. That backend has been removed
-and can no longer be started, but such saved profiles still validate offline and
-are applied at boot as before. Schemas 1/2/3/4/5 remain offline-compatible.
+HTTPS repairs save schema 4 `public_error_checked` profiles with
+`traffic_backend: cloudflare_https`. Existing `cloudflare_https_experimental`
+profiles remain valid offline. Only the current backend can start a new job.
+Schemas 1 through 5 remain offline-compatible.
 
 Live progress reports phase, the actual zero-based timing index and candidate
 position/total, verification round, elapsed time, reconnect countdown and received
@@ -141,10 +165,10 @@ without trying to hide inconclusive measurements.
 Public repair first checks the current setting at 10 Mbps for 20 seconds,
 about 25 MB. If no CRC corruption is observed, it does not change or save timing.
 Only measured hardware CRC triggers a temporary, guarded timing search over
-supported indices0-31. Candidates get three-second receive screens; corrupt
+supported indices 0-31. Candidates get three-second receive screens; corrupt
 candidates terminate early. A promising candidate must then pass two complete
 20-second receive checks, with the timing re-applied between them. Each full check needs
-at least20MB,18-21 seconds, an actual8-12Mbps receive rate, zero CRC, and matching
+at least 20 MB, 18-21 seconds, an actual 8-12 Mbps receive rate, zero CRC, and matching
 onboard interface/source/index/generation evidence. Public congestion, busy
 servers, timeout, low traffic and link/identity changes are
 inconclusive: they do not reject timing and cause restoration rather than retries.
@@ -152,7 +176,8 @@ The first repeatedly verified candidate is automatically saved, with an explicit
 reduced-evidence profile type; this does not certify gigabit throughput.
 After each timing change, recovery waits for both gigabit carrier and an available
 onboard IPv4 address, allowing DHCP to recover without forcing its old address.
-Fresh hardware CRC during this recovery rejects that timing early. A candidate's
+The service waits for the link to settle before taking a fresh CRC baseline
+so that link training does not reject a candidate. A candidate's
 DHCP/link timeout is inconclusive, not corruption or a clean result. The job
 restores the original timing, positively rechecks its carrier, IPv4, identity,
 driver generation/application and onboard route, then leases that proven
@@ -163,15 +188,15 @@ A valid same-device previous profile can prioritize a candidate, but it still
 requires fresh screening and both full verification rounds. First-time users
 without that hint use the same bounded search and recovery path.
 Release-default runtime state is distinct from an explicitly selected timing.
-In particular, the vendor's default index0 can retain a DT/inherited delay;
-explicit index0 sets delay0. A fresh-device search therefore still tests explicit0
+In particular, the vendor's default index 0 can retain a DT/inherited delay;
+explicit index 0 sets delay 0. A fresh-device search therefore still tests explicit 0
 when the original runtime state is release-default rather than a selected index.
 
 The bounded receiver stops at each duration or requested payload and independently
-enforces32MiB per attempt. The whole job reserves full next-attempt payloads
-before starting, including both final rounds together, with a256MiB hard payload
-budget and20-minute wall deadline. An initial check, all32 short screens and one
-two-round verification request about195MB; early corruption often uses less.
+enforces 32 MiB per attempt. The whole job reserves full next-attempt payloads
+before starting, including both final rounds together, with a 256 MiB hard payload
+budget and 20-minute wall deadline. An initial check, all 32 short screens and one
+two-round verification request about 195 MB; early corruption often uses less.
 Reservations still count failed/short attempts, so late failures cannot bypass
 the budget. Control messages are separately bounded.
 TCP headers, retransmissions and unrelated interface traffic are not test
@@ -195,10 +220,10 @@ closing their progress UI does not undo an acknowledged driver/storage change.
 Profiles live in `/storage/.config/ethernet-calibration/active.json` and
 `previous.json`, covered by the existing user-configuration backup. They contain
 hardware/backend identity and verification evidence, not server addresses.
-Existing schema1 LAN profiles retain their full bidirectional acceptance policy.
-Schema2 `public_error_checked` profiles require two measured receive rounds and
+Existing schema 1 LAN profiles retain their full bidirectional acceptance policy.
+Schema 2 and 4 `public_error_checked` profiles require two measured receive rounds and
 distinct driver generations (timing re-applied between rounds); they cannot masquerade as LAN gigabit profiles.
-Both types apply offline at boot through the same guarded driver interface.
+All types apply offline at boot through the same guarded driver interface.
 Public saves keep a previous LAN profile when replacing a public profile (unless
 the new timing equals the LAN timing, which then is no distinct fallback), and
 clearing a public active profile also retains validated previous LAN history.
@@ -274,6 +299,9 @@ For focused policy/controller tests on Linux:
 ```sh
 python3 -m unittest discover -s projects/Amlogic-ce/devices/Amlogic-ng/packages/sysutils/ethernet-calibration/tests
 ```
+
+The HTTPS tests use the `openssl` command and a loopback TLS server. Two
+full downloads take about 40 seconds. No public test server is contacted.
 
 The actual-C host regressions additionally require `cc` and
 `CE_CALIBRATION_KERNEL_SOURCE` pointing to a kernel tree with the calibration patch.
