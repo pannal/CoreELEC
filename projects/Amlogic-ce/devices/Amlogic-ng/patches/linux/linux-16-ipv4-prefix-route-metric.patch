@@ -1,0 +1,170 @@
+Subject: [PATCH] ipv4: Support IFA_RT_PRIORITY for connected prefix routes
+
+Let address owners set the metric of an IPv4 connected route on 4.9.
+Keep the priority with the address across link changes and report it
+in address dumps. Local and broadcast routes retain their defaults.
+
+--- a/include/uapi/linux/if_addr.h
++++ b/include/uapi/linux/if_addr.h
+@@ -32,6 +32,7 @@
+ 	IFA_CACHEINFO,
+ 	IFA_MULTICAST,
+ 	IFA_FLAGS,
++	IFA_RT_PRIORITY,	/* u32 metric for the prefix route */
+ 	__IFA_MAX,
+ };
+ 
+--- a/include/linux/inetdevice.h
++++ b/include/linux/inetdevice.h
+@@ -148,6 +148,7 @@
+ 	__u32			ifa_preferred_lft;
+ 	unsigned long		ifa_cstamp; /* created timestamp */
+ 	unsigned long		ifa_tstamp; /* updated timestamp */
++	__u32			ifa_rt_priority;
+ };
+ 
+ int register_inetaddr_notifier(struct notifier_block *nb);
+--- a/include/net/route.h
++++ b/include/net/route.h
+@@ -215,6 +215,7 @@
+ 
+ struct in_ifaddr;
+ void fib_add_ifaddr(struct in_ifaddr *);
++int fib_update_prefix_metric(struct in_ifaddr *ifa, u32 metric);
+ void fib_del_ifaddr(struct in_ifaddr *, struct in_ifaddr *);
+ 
+ static inline void ip_rt_put(struct rtable *rt)
+--- a/net/ipv4/devinet.c
++++ b/net/ipv4/devinet.c
+@@ -105,6 +105,7 @@
+ 	[IFA_LABEL]     	= { .type = NLA_STRING, .len = IFNAMSIZ - 1 },
+ 	[IFA_CACHEINFO]		= { .len = sizeof(struct ifa_cacheinfo) },
+ 	[IFA_FLAGS]		= { .type = NLA_U32 },
++	[IFA_RT_PRIORITY]	= { .type = NLA_U32 },
+ };
+ 
+ #define IN4_ADDR_HSIZE_SHIFT	8
+@@ -807,6 +808,8 @@
+ 	ifa->ifa_mask = inet_make_mask(ifm->ifa_prefixlen);
+ 	ifa->ifa_flags = tb[IFA_FLAGS] ? nla_get_u32(tb[IFA_FLAGS]) :
+ 					 ifm->ifa_flags;
++	if (tb[IFA_RT_PRIORITY])
++		ifa->ifa_rt_priority = nla_get_u32(tb[IFA_RT_PRIORITY]);
+ 	ifa->ifa_scope = ifm->ifa_scope;
+ 	ifa->ifa_dev = in_dev;
+ 
+@@ -889,12 +892,19 @@
+ 		}
+ 		return __inet_insert_ifa(ifa, nlh, NETLINK_CB(skb).portid);
+ 	} else {
++		u32 metric = ifa->ifa_rt_priority;
++		int err;
++
+ 		inet_free_ifa(ifa);
+-
+ 		if (nlh->nlmsg_flags & NLM_F_EXCL ||
+ 		    !(nlh->nlmsg_flags & NLM_F_REPLACE))
+ 			return -EEXIST;
+ 		ifa = ifa_existing;
++		if (metric != ifa->ifa_rt_priority) {
++			err = fib_update_prefix_metric(ifa, metric);
++			if (err)
++				return err;
++		}
+ 		set_ifa_lifetime(ifa, valid_lft, prefered_lft);
+ 		cancel_delayed_work(&check_lifetime_work);
+ 		queue_delayed_work(system_power_efficient_wq,
+@@ -1514,6 +1524,7 @@
+ 	       + nla_total_size(4) /* IFA_BROADCAST */
+ 	       + nla_total_size(IFNAMSIZ) /* IFA_LABEL */
+ 	       + nla_total_size(4)  /* IFA_FLAGS */
++	       + nla_total_size(4)  /* IFA_RT_PRIORITY */
+ 	       + nla_total_size(sizeof(struct ifa_cacheinfo)); /* IFA_CACHEINFO */
+ }
+ 
+@@ -1583,6 +1594,8 @@
+ 	    (ifa->ifa_label[0] &&
+ 	     nla_put_string(skb, IFA_LABEL, ifa->ifa_label)) ||
+ 	    nla_put_u32(skb, IFA_FLAGS, ifa->ifa_flags) ||
++	    (ifa->ifa_rt_priority &&
++	     nla_put_u32(skb, IFA_RT_PRIORITY, ifa->ifa_rt_priority)) ||
+ 	    put_cacheinfo(skb, ifa->ifa_cstamp, ifa->ifa_tstamp,
+ 			  preferred, valid))
+ 		goto nla_put_failure;
+--- a/net/ipv4/fib_frontend.c
++++ b/net/ipv4/fib_frontend.c
+@@ -809,7 +809,8 @@
+  * to fib engine. It is legal, because all events occur
+  * only when netlink is already locked.
+  */
+-static void fib_magic(int cmd, int type, __be32 dst, int dst_len, struct in_ifaddr *ifa)
++static int fib_magic_metric(int cmd, int type, __be32 dst, int dst_len,
++			    struct in_ifaddr *ifa, u32 metric)
+ {
+ 	struct net *net = dev_net(ifa->ifa_dev->dev);
+ 	u32 tb_id = l3mdev_fib_table(ifa->ifa_dev->dev);
+@@ -820,6 +821,7 @@
+ 		.fc_dst = dst,
+ 		.fc_dst_len = dst_len,
+ 		.fc_prefsrc = ifa->ifa_local,
++		.fc_priority = metric,
+ 		.fc_oif = ifa->ifa_dev->dev->ifindex,
+ 		.fc_nlflags = NLM_F_CREATE | NLM_F_APPEND,
+ 		.fc_nlinfo = {
+@@ -832,7 +834,7 @@
+ 
+ 	tb = fib_new_table(net, tb_id);
+ 	if (!tb)
+-		return;
++		return -ENOBUFS;
+ 
+ 	cfg.fc_table = tb->tb_id;
+ 
+@@ -842,9 +844,44 @@
+ 		cfg.fc_scope = RT_SCOPE_HOST;
+ 
+ 	if (cmd == RTM_NEWROUTE)
+-		fib_table_insert(net, tb, &cfg);
+-	else
+-		fib_table_delete(net, tb, &cfg);
++		return fib_table_insert(net, tb, &cfg);
++	return fib_table_delete(net, tb, &cfg);
++}
++
++static void fib_magic(int cmd, int type, __be32 dst, int dst_len,
++		      struct in_ifaddr *ifa)
++{
++	fib_magic_metric(cmd, type, dst, dst_len, ifa,
++			 type == RTN_UNICAST ? ifa->ifa_rt_priority : 0);
++}
++
++/* RTM_NEWADDR with NLM_F_REPLACE does not reinsert the address. */
++int fib_update_prefix_metric(struct in_ifaddr *ifa, u32 metric)
++{
++	struct net_device *dev = ifa->ifa_dev->dev;
++	__be32 prefix = ifa->ifa_address & ifa->ifa_mask;
++	int err;
++
++	if ((dev->flags & IFF_UP) && !(dev->flags & IFF_LOOPBACK) &&
++	    !(ifa->ifa_flags & (IFA_F_SECONDARY | IFA_F_NOPREFIXROUTE)) &&
++	    !ipv4_is_zeronet(prefix) &&
++	    (prefix != ifa->ifa_local || ifa->ifa_prefixlen < 32)) {
++		/* A zero priority matches any metric on delete in 4.9.
++		 * Remove the old entry first so we cannot delete its replacement.
++		 */
++		fib_magic(RTM_DELROUTE, RTN_UNICAST, prefix,
++			  ifa->ifa_prefixlen, ifa);
++		err = fib_magic_metric(RTM_NEWROUTE, RTN_UNICAST, prefix,
++				       ifa->ifa_prefixlen, ifa, metric);
++		if (err && err != -EEXIST) {
++			fib_magic(RTM_NEWROUTE, RTN_UNICAST, prefix,
++				  ifa->ifa_prefixlen, ifa);
++			return err;
++		}
++	}
++
++	ifa->ifa_rt_priority = metric;
++	return 0;
+ }
+ 
+ void fib_add_ifaddr(struct in_ifaddr *ifa)

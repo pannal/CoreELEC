@@ -1,0 +1,142 @@
+Subject: [PATCH] ipconfig: Apply Ethernet/Wi-Fi preference to IPv4 prefix routes
+
+The kernel appends connected routes of equal priority in address order.
+Give the lower-ranked technology a prefix metric of one so a late cable
+connection can take over local traffic without removing the Wi-Fi route.
+Leave default routes, VPNs and other address users alone.
+
+--- a/src/connman.h
++++ b/src/connman.h
+@@ -162,6 +162,8 @@
+ #include <connman/inet.h>
+ 
+ char **__connman_inet_get_running_interfaces(void);
++int __connman_inet_set_address_with_metric(int index,
++			struct connman_ipaddress *ipaddress, uint32_t metric);
+ int __connman_inet_modify_address(int cmd, int flags, int index, int family,
+ 				const char *address,
+ 				const char *peer,
+--- a/src/inet.c
++++ b/src/inet.c
+@@ -75,13 +75,16 @@
+ 	return 0;
+ }
+ 
+-int __connman_inet_modify_address(int cmd, int flags,
++/* Linux IPv4 address attribute, also used with older UAPI headers. */
++#define CONNMAN_IFA_RT_PRIORITY 9
++
++static int modify_address(int cmd, int flags,
+ 				int index, int family,
+ 				const char *address,
+ 				const char *peer,
+ 				unsigned char prefixlen,
+ 				const char *broadcast,
+-				bool is_p2p)
++				bool is_p2p, uint32_t metric)
+ {
+ 	uint8_t request[NLMSG_ALIGN(sizeof(struct nlmsghdr)) +
+ 			NLMSG_ALIGN(sizeof(struct ifaddrmsg)) +
+@@ -151,6 +154,15 @@
+ 		 * getifaddrs() cannot interpret destination address.
+ 		 */
+ 		if (!is_p2p) {
++			if (metric && !peer && prefixlen && prefixlen < 32) {
++				err = __connman_inet_rtnl_addattr_l(header,
++						sizeof(request),
++						CONNMAN_IFA_RT_PRIORITY,
++						&metric, sizeof(metric));
++				if (err < 0)
++					return err;
++			}
++
+ 			if (broadcast)
+ 				inet_pton(AF_INET, broadcast, &ipv4_bcast);
+ 			else
+@@ -197,6 +209,15 @@
+ 	return err;
+ }
+ 
++int __connman_inet_modify_address(int cmd, int flags, int index, int family,
++				const char *address, const char *peer,
++				unsigned char prefixlen, const char *broadcast,
++				bool is_p2p)
++{
++	return modify_address(cmd, flags, index, family, address, peer,
++				prefixlen, broadcast, is_p2p, 0);
++}
++
+ static bool is_addr_unspec(int family, struct sockaddr *addr)
+ {
+ 	struct sockaddr_in *in4;
+@@ -502,6 +523,12 @@
+ 
+ int connman_inet_set_address(int index, struct connman_ipaddress *ipaddress)
+ {
++	return __connman_inet_set_address_with_metric(index, ipaddress, 0);
++}
++
++int __connman_inet_set_address_with_metric(int index,
++			struct connman_ipaddress *ipaddress, uint32_t metric)
++{
+ 	int err;
+ 	unsigned char prefix_len;
+ 	const char *address, *broadcast, *peer;
+@@ -518,9 +545,9 @@
+ 
+ 	DBG("index %d address %s prefix_len %d", index, address, prefix_len);
+ 
+-	err = __connman_inet_modify_address(RTM_NEWADDR,
+-				NLM_F_REPLACE | NLM_F_ACK, index, AF_INET,
+-				address, peer, prefix_len, broadcast, is_p2p);
++	err = modify_address(RTM_NEWADDR, NLM_F_REPLACE | NLM_F_ACK,
++				index, AF_INET, address, peer, prefix_len,
++				broadcast, is_p2p, metric);
+ 	if (err < 0) {
+ 		connman_error("%s: %s", __func__, strerror(-err));
+ 		return err;
+--- a/src/ipconfig.c
++++ b/src/ipconfig.c
+@@ -1654,6 +1654,30 @@
+ 	return ipconfig->method;
+ }
+ 
++/* Use the same first matching technology as service_compare_preferred().
++ * Only break the Ethernet/Wi-Fi tie. The kernel owns route lifetime.
++ */
++static uint32_t ipv4_prefix_metric(int index)
++{
++	enum connman_service_type type;
++	const unsigned int *tech;
++
++	type = connman_service_get_type(
++			__connman_service_lookup_from_index(index));
++	if (type != CONNMAN_SERVICE_TYPE_ETHERNET &&
++			type != CONNMAN_SERVICE_TYPE_WIFI)
++		return 0;
++
++	tech = connman_setting_get_uint_list("PreferredTechnologies");
++	for (; tech && *tech; tech++) {
++		if (*tech == CONNMAN_SERVICE_TYPE_ETHERNET ||
++				*tech == CONNMAN_SERVICE_TYPE_WIFI)
++			return *tech == type ? 0 : 1;
++	}
++
++	return 0;
++}
++
+ int __connman_ipconfig_address_add(struct connman_ipconfig *ipconfig)
+ {
+ 	switch (ipconfig->method) {
+@@ -1665,8 +1689,9 @@
+ 	case CONNMAN_IPCONFIG_METHOD_DHCP:
+ 	case CONNMAN_IPCONFIG_METHOD_MANUAL:
+ 		if (ipconfig->type == CONNMAN_IPCONFIG_TYPE_IPV4)
+-			return connman_inet_set_address(ipconfig->index,
+-							ipconfig->address);
++			return __connman_inet_set_address_with_metric(
++					ipconfig->index, ipconfig->address,
++					ipv4_prefix_metric(ipconfig->index));
+ 		else if (ipconfig->type == CONNMAN_IPCONFIG_TYPE_IPV6)
+ 			return connman_inet_set_ipv6_address(
+ 					ipconfig->index, ipconfig->address);
