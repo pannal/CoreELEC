@@ -1,0 +1,107 @@
+Subject: [PATCH] wifi: Scan all channels at power-on and allow one association retry
+
+The last saved frequency can hide other BSSs for the same SSID. Keep
+the directed probes, including hidden networks, without restricting
+the initial scan to the channels saved by previous connections.
+
+A failed DHD join can surface as an unspecified association failure.
+For saved auto-connect networks, let wpa_supplicant try another BSS
+once before ConnMan tears down the connection. Keep WPS and password
+failure handling separate.
+
+--- a/plugins/wifi.c
++++ b/plugins/wifi.c
+@@ -74,6 +74,7 @@
+ #define P2P_LISTEN_PERIOD 500
+ #define P2P_LISTEN_INTERVAL 2000
+ 
++#define ASSOC_STATUS_UNSPECIFIED_FAILURE 1
+ #define ASSOC_STATUS_AUTH_TIMEOUT 16
+ #define ASSOC_STATUS_NO_CLIENT 17
+ #define LOAD_SHAPING_MAX_RETRIES 3
+@@ -146,6 +147,7 @@
+ 	unsigned int watch;
+ 	int retries;
+ 	int load_shaping_retries;
++	bool assoc_retried;
+ 	struct hidden_params *hidden;
+ 	bool postpone_hidden;
+ 	struct wifi_tethering_info *tethering_param;
+@@ -1996,6 +1998,14 @@
+ 		if (ret <= 0) {
+ 			g_supplicant_free_scan_params(scan_params);
+ 			return wifi_scan_simple(device);
++		}
++
++		/* Power-on scans use UNKNOWN. Probe saved SSIDs on all
++		 * channels so a previous band cannot hide a better BSS.
++		 */
++		if (params->type == CONNMAN_SERVICE_TYPE_UNKNOWN) {
++			g_clear_pointer(&scan_params->freqs, g_free);
++			scan_params->num_freqs = 0;
+ 		}
+ 	}
+ 
+@@ -2264,6 +2274,7 @@
+ 
+ 		wifi->network = connman_network_ref(network);
+ 		wifi->retries = 0;
++		wifi->assoc_retried = false;
+ 
+ 		return g_supplicant_interface_connect(interface, ssid,
+ 						connect_callback, network);
+@@ -2497,6 +2508,28 @@
+ 	return FALSE;
+ }
+ 
++/* DHD can report a join timeout as status 1. Leave the saved network
++ * enabled for one supplicant rescan before reporting connect-failed.
++ */
++static bool retry_saved_association(struct wifi_data *wifi)
++{
++	struct connman_service *service;
++
++	if (wifi->state != G_SUPPLICANT_STATE_ASSOCIATING ||
++			wifi->assoc_code != ASSOC_STATUS_UNSPECIFIED_FAILURE ||
++			wifi->connected || wifi->disconnecting ||
++			wifi->pending_network || wifi->assoc_retried)
++		return false;
++
++	service = connman_service_lookup_from_network(wifi->network);
++	if (!service || !connman_service_get_favorite(service) ||
++			!connman_service_get_autoconnect(service))
++		return false;
++
++	wifi->assoc_retried = true;
++	return true;
++}
++
+ static bool handle_4way_handshake_failure(GSupplicantInterface *interface,
+ 					struct connman_network *network,
+ 					struct wifi_data *wifi)
+@@ -2603,6 +2636,7 @@
+ 
+ 	case G_SUPPLICANT_STATE_AUTHENTICATING:
+ 	case G_SUPPLICANT_STATE_ASSOCIATING:
++		wifi->assoc_code = 0;
+ 		stop_autoscan(device);
+ 
+ 		if (!wifi->connected)
+@@ -2622,6 +2656,7 @@
+ 		wifi->disconnect_code = 0;
+ 		wifi->assoc_code = 0;
+ 		wifi->load_shaping_retries = 0;
++		wifi->assoc_retried = false;
+ 		break;
+ 
+ 	case G_SUPPLICANT_STATE_DISCONNECTED:
+@@ -2640,6 +2675,9 @@
+ 			break;
+ 
+ 		if (handle_assoc_status_code(interface, wifi))
++			break;
++
++		if (!wps && retry_saved_association(wifi))
+ 			break;
+ 
+ 		/* If previous state was 4way-handshake, then
