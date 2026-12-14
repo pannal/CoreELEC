@@ -1,0 +1,82 @@
+From: SamuriHL <samurihl@msn.com>
+Date: Mon, 14 Dec 2026 14:00:00 -0500
+Subject: [PATCH] bluray: a start on a mark's packet reaches the mark
+
+A mark counted as ahead only when its packet was past the title
+position, so a seek or playlist start on a mark's own packet never
+reached it. The entry map gives marks a fraction of a second apart one
+packet: Avatar: The Way of Water starts its menu loop at a playitem
+whose two marks share its first packet, and its menu is drawn on those
+marks, so after the top menu was called from the feature the menu never
+came back. A mark on the start packet is now ahead unless it is timed
+before the start.
+---
+ src/libbluray/bluray.c | 20 +++++++++++++++-----
+ 1 file changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -1706,15 +1706,21 @@
+  * PlayMark tracking
+  */
+ 
+-static void _find_next_playmark(BLURAY *bd)
++/* The next mark playback reaches from the title position, which it starts
++ * at title time at_time. A mark on the start packet is ahead unless it is
++ * timed before at_time: the entry map gives marks a fraction of a second
++ * apart one packet, and a start at the first of them (BD-J starting a menu
++ * loop at a playitem) would otherwise never reach any of them. */
++static void _find_next_playmark(BLURAY *bd, uint32_t at_time)
+ {
+     unsigned ii;
+ 
+     bd->next_mark = -1;
+     bd->next_mark_pos = (uint64_t)-1;
+     for (ii = 0; ii < bd->title->mark_list.count; ii++) {
+-        uint64_t pos = (uint64_t)bd->title->mark_list.mark[ii].title_pkt * 192L;
+-        if (pos > bd->s_pos) {
++        const NAV_MARK *mark = &bd->title->mark_list.mark[ii];
++        uint64_t pos = (uint64_t)mark->title_pkt * 192L;
++        if (pos > bd->s_pos || (pos == bd->s_pos && mark->title_time >= at_time)) {
+             bd->next_mark = ii;
+             bd->next_mark_pos = pos;
+             break;
+@@ -1759,7 +1765,7 @@
+ 
+     result = _seek_stream(bd, &bd->st0, clip, clip_pkt);
+     if (result >= 0) {
+-        uint32_t media_time;
++        uint32_t media_time, at_time;
+ 
+         gc_run(bd->graphics_controller, GC_CTRL_SEEK, 0, NULL);
+ 
+@@ -1770,14 +1776,16 @@
+         media_time = _update_time_psr_from_stream(bd);
+ 
+         /* emit notification events */
++        at_time = clip->title_time;
+         if (media_time >= clip->in_time) {
+             media_time = media_time - clip->in_time + clip->title_time;
++            at_time = media_time;
+         }
+         _queue_event(bd, BD_EVENT_SEEK, media_time);
+         _bdj_event(bd, BDJ_EVENT_SEEK, media_time);
+ 
+         /* playmark tracking */
+-        _find_next_playmark(bd);
++        _find_next_playmark(bd, at_time);
+ 
+         /* reset PG decoder and controller */
+         if (bd->graphics_controller) {
+@@ -2644,7 +2652,7 @@
+     if (_open_m2ts(bd, &bd->st0)) {
+         BD_DEBUG(DBG_BLURAY, "Title %s selected\n", f_name);
+ 
+-        _find_next_playmark(bd);
++        _find_next_playmark(bd, 0);
+ 
+         _preload_subpaths(bd);
+ 
+-- 
+2.43.0
