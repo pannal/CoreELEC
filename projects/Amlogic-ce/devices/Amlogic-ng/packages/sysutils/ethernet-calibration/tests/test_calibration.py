@@ -4,6 +4,7 @@ from pathlib import Path
 import json
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -55,6 +56,31 @@ def slot_bytes(store):
             for path in (store.directory / (name + '.json'),)}
 
 
+def iperf_result(seconds, bps=940_000_000, retransmits=27):
+    """iperf3 -J summary like a Linux server sends: a healthy sender retransmits in slow start."""
+    summary = {'bits_per_second': bps, 'bytes': int(bps * seconds / 8), 'seconds': seconds}
+    return {'end': {'sum_sent': dict(summary, retransmits=retransmits),
+                    'sum_received': dict(summary)}}
+
+
+class IperfServer:
+    """Stands in for run_command: answers routes and runs iperf3 per the adapter's timing."""
+
+    def __init__(self, adapter, outcome):
+        self.adapter, self.outcome = adapter, outcome
+        self.calls = []
+
+    def __call__(self, arguments, *_, **__):
+        if arguments[0] == 'ip':
+            return '192.168.50.10 dev eth0'
+        seconds = int(arguments[arguments.index('-t') + 1])
+        self.calls.append((self.adapter.index, seconds, list(self.adapter.commands)))
+        result = self.outcome(self.adapter.index, seconds)
+        if isinstance(result, Exception):
+            raise result
+        return json.dumps(result if isinstance(result, dict) else {'error': result})
+
+
 class FakeAdapter:
     identity = {'backend': cal.BACKEND}
     name = 'eth0'
@@ -98,6 +124,12 @@ class FakeAdapter:
     def link_ready(self):
         return True
 
+    def link_problem(self):
+        if not self.carrier:
+            return 'no Ethernet link'
+        return ('Ethernet is connected at %s Mb/s; calibration needs 1 Gb/s full duplex'
+                % self.speed)
+
     def counters(self):
         return {'rx_bytes': 0, 'tx_bytes': 0, 'rx_packets': 0, 'crc:rx_crc': 0}
 
@@ -126,6 +158,41 @@ class PolicyTests(unittest.TestCase):
             cancel.wait.return_value = False
             adapter.wait_ready(cancel, '192.168.50.84')
         self.assertEqual(address.call_count, 2)
+
+    def test_link_not_ready_reports_what_was_seen_without_blaming_the_cable(self):
+        cases = (({'carrier': '0'}, None, 'no Ethernet link'),
+                 ({'speed': '100', 'duplex': 'full'}, None, 'connected at 100 Mb/s;'),
+                 ({'speed': '1000', 'duplex': 'half'}, None, '1000 Mb/s half duplex'),
+                 ({'speed': '-1', 'duplex': 'unknown'}, None, 'speed is not known'),
+                 ({}, '0.0.0.0', 'no IPv4 address'))
+        for files, address, expected in cases:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as directory:
+                adapter = object.__new__(cal.Adapter)
+                adapter.root = Path(directory)
+                for name, value in dict({'carrier': '1', 'speed': '1000', 'duplex': 'full'},
+                                        **files).items():
+                    (adapter.root / name).write_text(value + '\n')
+                cancel = mock.Mock()
+                cancel.wait.return_value = False
+                with mock.patch.object(adapter, 'address', return_value=address or '192.168.50.84'), \
+                        mock.patch.object(cal.time, 'monotonic', side_effect=[0, 0, 21]):
+                    with self.assertRaises(cal.CandidateError) as raised:
+                        adapter.wait_ready(cancel, require_address=True)
+                self.assertIn(expected, str(raised.exception))
+                self.assertNotIn('cable', str(raised.exception).lower())
+                self.assertEqual(raised.exception.reason, 'link')
+
+    def test_slow_server_with_crc_at_current_timing_reports_both(self):
+        job = cal.Job(FakeAdapter(), mock.Mock(), '192.168.50.10', 5201, False, mock.Mock())
+        job.reference = cal.CRCError('CRC errors detected')
+        slow = cal.CandidateError('slow', reason='slow', bps=285_000_000)
+        result = job.diagnose({5: slow, 4: cal.CRCError('CRC errors detected')}, 30)
+        self.assertIsInstance(result, cal.Inconclusive)
+        self.assertEqual(result.reason, 'too_slow')
+        self.assertIn('Packet errors were seen at the current timing', str(result))
+        self.assertIn('285 Mbit/s', str(result))
+        self.assertNotIn('wired gigabit', str(result))
+        self.assertNotIn('cable', str(result).lower())
 
     def test_endpoint_requires_public_consent_and_valid_port(self):
         self.assertEqual(cal.endpoint('192.168.50.10', 5201), ('192.168.50.10', 5201))
@@ -194,6 +261,25 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(cal.verify_measurement(result, before, after, True, 30)['retransmits'], 0)
         with self.assertRaises(cal.CalibrationError):
             cal.verify_measurement(result, before, after, False, 30)
+
+    def test_sender_retransmits_are_recorded_not_rejected(self):
+        before = {'rx_bytes': 0, 'tx_bytes': 0, 'rx_packets': 0, 'crc:rx_crc': 0}
+        after = dict(before, rx_bytes=4_000_000_000, tx_bytes=4_000_000_000)
+        for reverse in (True, False):
+            result = iperf_result(30, retransmits=27)
+            self.assertEqual(cal.verify_measurement(result, before, after, reverse, 30)
+                             ['retransmits'], 27)
+        with self.assertRaises(cal.CRCError):
+            cal.verify_measurement(result, before, dict(after, **{'crc:rx_crc': 1}), True, 30)
+        with self.assertRaises(cal.CandidateError) as slow:
+            cal.verify_measurement(iperf_result(30, bps=285_000_000), before, after, True, 30)
+        self.assertEqual((slow.exception.reason, slow.exception.bps), ('slow', 285_000_000))
+        saved = profile()
+        saved['verification']['receive']['retransmits'] = 27
+        self.assertEqual(cal.validate_profile(saved, saved['identity']), 29)
+        saved['verification']['receive']['retransmits'] = -1
+        with self.assertRaises(cal.CalibrationError):
+            cal.validate_profile(saved, saved['identity'])
 
     def test_malformed_or_missing_verification_is_not_a_pass(self):
         for result in ({}, {'end': {}}, {'end': {'sum_received': evidence()}}):
@@ -525,12 +611,391 @@ class TransactionTests(unittest.TestCase):
         job = cal.Job(self.adapter, self.store, '192.168.50.10', 5201, False, mock.Mock())
         with mock.patch.object(cal, 'adapters', return_value=[self.adapter]), \
                 mock.patch.object(cal, 'run_command', return_value='192.168.50.10 dev eth0'), \
+                mock.patch.object(job, 'measure', side_effect=cal.CandidateError(
+                    'timed out', reason='timeout')), \
                 mock.patch.object(cal.socket, 'socket') as factory:
             factory.return_value.__enter__.return_value.connect.side_effect = ConnectionRefusedError()
             with self.assertRaises(cal.Inconclusive) as raised:
                 job.run()
         self.assertEqual(raised.exception.reason, 'unreachable')
         self.assertEqual(self.adapter.commands, [])
+
+    def lan_job(self, outcome):
+        self.adapter = TrafficAdapter()
+        job = cal.Job(self.adapter, self.store, '192.168.50.10', 5201, False, mock.Mock())
+        job.cancel = mock.Mock()
+        job.cancel.is_set.return_value = False
+        job.cancel.wait.return_value = False
+        server = IperfServer(self.adapter, outcome)
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(cal, 'LINK_SETTLE_SECONDS', 0).start()
+        mock.patch.object(cal, 'adapters', return_value=[self.adapter]).start()
+        mock.patch.object(cal, 'run_command', side_effect=server).start()
+        return job, server
+
+    def test_healthy_nic_with_linux_server_retransmits_keeps_current_timing(self):
+        job, server = self.lan_job(lambda index, seconds: iperf_result(seconds))
+        job.run()
+        self.assertIsNone(self.store.load())
+        self.assertEqual((self.adapter.index, self.adapter.lease, self.adapter.commands),
+                         (30, False, []))
+        # Quick check, then full send and receive tests, all at the current timing.
+        self.assertEqual(server.calls, [(30, 2, []), (30, 30, []), (30, 30, [])])
+        last = job.notify.call_args[0][0]
+        self.assertEqual({key: last[key] for key in ('phase', 'index', 'changed', 'kept')},
+                         {'phase': 'complete', 'index': 30, 'changed': False, 'kept': True})
+        self.assertIsNotNone(job.last_measurement)
+
+    def crc_at(self, bad):
+        """Outcome that adds CRC errors whenever bad(index, seconds, leased) is true."""
+        def outcome(index, seconds):
+            if bad(index, seconds, bool(self.adapter.commands)):
+                self.adapter.crc += 5
+            return iperf_result(seconds)
+        return outcome
+
+    def test_slow_clean_current_timing_is_kept_not_searched(self):
+        job, server = self.lan_job(
+            lambda index, seconds: iperf_result(seconds, bps=500_000_000)
+            if seconds == 30 else iperf_result(seconds))
+        with self.assertRaises(cal.Inconclusive) as raised:
+            job.run()
+        self.assertEqual(raised.exception.reason, 'too_slow')
+        self.assertNotIn('cable', str(raised.exception))
+        self.assertIsNone(self.store.load())
+        self.assertEqual((self.adapter.index, self.adapter.commands), (30, []))
+        self.assertEqual(server.calls, [(30, 2, []), (30, 30, [])])
+
+    def test_slow_or_failed_first_probe_without_crc_never_changes_the_timing(self):
+        # A NAS waking up, a slow server or a broken test is not timing evidence, even if
+        # the server would be fast again by the time a scan ran.
+        for first, reason in ((iperf_result(2, bps=285_000_000), 'too_slow'),
+                              (cal.CandidateError('Traffic timed out at this timing candidate',
+                                                  reason='timeout'), 'unreachable'),
+                              ('unable to receive parameters from server', 'unverified')):
+            with self.subTest(reason=reason):
+                calls = []
+
+                def outcome(index, seconds):
+                    calls.append(index)
+                    return first if len(calls) == 1 else iperf_result(seconds)
+
+                job, server = self.lan_job(outcome)
+                with mock.patch.object(cal.socket, 'socket'):
+                    with self.assertRaises(cal.Inconclusive) as raised:
+                        job.run()
+                self.assertEqual(raised.exception.reason, reason)
+                self.assertNotIn('cable', str(raised.exception).lower())
+                self.assertEqual((self.adapter.index, self.adapter.commands), (30, []))
+                self.assertIsNone(self.store.load())
+                self.assertEqual(server.calls, [(30, 2, [])])
+
+    def test_crc_counted_before_a_traffic_timeout_starts_the_scan(self):
+        def outcome(index, seconds):
+            if index >= 26 and not self.adapter.commands or index >= 26 and seconds == 2:
+                self.adapter.crc += 5
+                return cal.CandidateError('Traffic timed out at this timing candidate',
+                                          reason='timeout')
+            return iperf_result(seconds)
+
+        job, server = self.lan_job(outcome)
+        job.run()
+        saved = self.store.load()
+        self.assertLess(saved['index'], 26)
+        self.assertIsInstance(job.reference, cal.CRCError)
+
+    def test_recent_crc_skips_keeping_a_briefly_clean_timing(self):
+        job, server = self.lan_job(self.crc_at(lambda index, seconds, leased: index >= 26))
+        job.recent_crc = True
+        # The quick check at 30 is made to pass, as intermittent errors would let it.
+        job.reachable = lambda source: setattr(job, 'reference', iperf_result(2))
+        job.run()
+        saved = self.store.load()
+        self.assertLess(saved['index'], 26)
+        self.assertNotIn((30, 30, []), server.calls)
+
+    def test_crc_at_current_timing_is_searched_and_retransmits_do_not_block_saving(self):
+        job, server = self.lan_job(self.crc_at(
+            lambda index, seconds, leased: index >= 26 and (seconds == 30 or leased)))
+        job.run()
+        saved = self.store.load()
+        self.assertEqual(saved['verification']['receive']['retransmits'], 27)
+        self.assertEqual(cal.validate_profile(saved, self.adapter.identity), saved['index'])
+        self.assertLess(saved['index'], 26)
+        self.assertEqual(self.adapter.index, saved['index'])
+        self.assertFalse(self.adapter.lease)
+        self.assertEqual(server.calls[:2], [(30, 2, []), (30, 30, [])])
+
+    def assert_worst_case_within_budget(self, outcome):
+        job, server = self.lan_job(outcome)
+        with self.assertRaises(cal.Inconclusive) as raised:
+            job.run()
+        self.assertEqual(raised.exception.reason, 'unverified')
+        self.assertLessEqual(job.traffic_seconds, cal.MAX_LAN_TRAFFIC_SECONDS)
+        self.assertLessEqual(job.traffic_bytes, cal.MAX_LAN_TRAFFIC_BYTES)
+        self.assertEqual((self.adapter.index, self.adapter.lease), (30, False))
+        self.assertIsNone(self.store.load())
+        return server
+
+    def test_worst_case_after_a_failed_keep_fits_the_budget(self):
+        verifications = []
+        kept = []
+
+        def bad(index, seconds, leased):
+            if not leased:
+                # The quick check passes; the full check fails on its last test.
+                kept.append(seconds)
+                return len(kept) == 3
+            if seconds == 2:
+                return index not in (29, 30)
+            verifications.append(index)
+            return len(verifications) == 4
+
+        server = self.assert_worst_case_within_budget(self.crc_at(bad))
+        self.assertEqual((kept, len(verifications)), ([2, 30, 30], 4))
+        self.assertEqual(len(server.calls), 3 + 32 + 4)
+
+    def test_worst_case_without_a_keep_fits_the_budget(self):
+        verifications = []
+
+        def bad(index, seconds, leased):
+            if not leased:
+                return True
+            if seconds == 2:
+                return index not in (29, 30)
+            verifications.append(index)
+            return len(verifications) % 4 == 0
+
+        self.assert_worst_case_within_budget(self.crc_at(bad))
+        self.assertEqual(len(verifications), 8)
+
+    def test_unverified_scan_message_is_neutral(self):
+        job = self.job()
+
+        def test(reverse, seconds, source):
+            if seconds == 30:
+                raise cal.CandidateError('Only 500 Mbit/s; check cable and switch',
+                                         reason='slow', bps=500_000_000)
+            return evidence()
+
+        with mock.patch.object(job, 'test', side_effect=test):
+            with self.assertRaises(cal.Inconclusive) as raised:
+                job.run()
+        self.assertEqual(raised.exception.reason, 'unverified')
+        self.assertIn('500 Mbit/s', str(raised.exception))
+        self.assertNotIn('cable', str(raised.exception))
+        self.assertEqual((self.adapter.index, self.adapter.lease), (30, False))
+        self.assertIsNone(self.store.load())
+
+    def test_crc_in_the_full_check_verifies_a_neighbour_not_the_failing_timing(self):
+        # Timing 30 passes 2-second probes but shows CRC over 30 seconds.
+        job, server = self.lan_job(self.crc_at(
+            lambda index, seconds, leased: (index == 30 and seconds == 30) or
+            (leased and index not in (29, 30, 31))))
+        job.run()
+        saved = self.store.load()
+        self.assertIn(saved['index'], (29, 31))
+        self.assertEqual(self.adapter.index, saved['index'])
+        verified = [call[0] for call in server.calls if call[1] == 30 and call[2]]
+        self.assertTrue(verified)
+        self.assertNotIn(30, verified)
+
+    def test_no_window_after_crc_in_the_full_check_does_not_claim_a_clean_timing(self):
+        job = cal.Job(self.adapter, self.store, '192.168.50.10', 5201, False, mock.Mock())
+        job.reference = evidence()
+        job.current_error = cal.CRCError('CRC')
+        result = job.diagnose({index: cal.CandidateError('timed out', reason='timeout')
+                               for index in range(32)})
+        self.assertNotIn('no packet errors', str(result))
+        result = job.diagnose({index: cal.CRCError('CRC') for index in range(32)})
+        self.assertEqual(result.reason, 'no_timing')
+
+    def test_no_window_with_recent_crc_does_not_claim_a_clean_timing(self):
+        job = cal.Job(self.adapter, self.store, '192.168.50.10', 5201, False, mock.Mock())
+        job.reference = evidence()
+        job.recent_crc = True
+        result = job.diagnose({index: cal.CRCError('CRC') for index in range(32)}, 30)
+        self.assertEqual(result.reason, 'no_timing')
+        result = job.diagnose({index: cal.CandidateError('timed out', reason='timeout')
+                               for index in range(32)}, 30)
+        self.assertNotIn('no packet errors', str(result))
+
+    def test_clean_current_timing_is_never_blamed_on_the_cable(self):
+        job = cal.Job(self.adapter, self.store, '192.168.50.10', 5201, False, mock.Mock())
+        crc = {index: cal.CRCError('CRC') for index in range(32)}
+        job.reference = evidence()
+        result = job.diagnose(crc)
+        self.assertIsInstance(result, cal.Inconclusive)
+        self.assertNotIn('cable', str(result))
+        job.reference = cal.CandidateError('slow', reason='slow', bps=300_000_000)
+        result = job.diagnose(crc)
+        self.assertEqual(result.reason, 'too_slow')
+        self.assertIn('300 Mbit/s', str(result))
+        job.reference = cal.CRCError('CRC')
+        self.assertEqual(job.diagnose(crc).reason, 'no_timing')
+
+    def test_slow_results_do_not_blame_a_server_this_job_measured_as_fast(self):
+        job = cal.Job(self.adapter, self.store, '192.168.50.10', 5201, False, mock.Mock())
+        job.reference = evidence()
+        job.current_error = cal.CRCError('CRC')
+        outcomes = {index: cal.CRCError('CRC') for index in range(32)}
+        outcomes.update({index: cal.CandidateError('slow', reason='slow', bps=610_000_000)
+                         for index in (5, 6, 7)})
+        result = job.diagnose(outcomes, 30)
+        self.assertEqual(result.reason, 'too_slow')
+        self.assertIn('610 Mbit/s', str(result))
+        self.assertNotIn(cal.SLOW_PATH, str(result))
+
+    def test_only_the_current_timing_being_slow_is_not_reported_as_other_timings(self):
+        job = cal.Job(self.adapter, self.store, '192.168.50.10', 5201, False, mock.Mock())
+        job.reference = cal.CandidateError('slow', reason='slow', bps=300_000_000)
+        outcomes = {index: cal.CRCError('CRC') for index in range(32)}
+        outcomes[30] = cal.CandidateError('slow', reason='slow', bps=300_000_000)
+        job.current_error = cal.CRCError('CRC')
+        result = job.diagnose(outcomes, 30)
+        self.assertNotIn('other timings reached', str(result))
+        self.assertEqual(result.reason, 'no_timing')
+
+    def test_the_current_timings_own_result_is_not_reported_as_other_timings(self):
+        job = cal.Job(self.adapter, self.store, '192.168.50.10', 5201, False, mock.Mock())
+        job.reference = evidence()
+        job.recent_crc = True
+        outcomes = {index: cal.CRCError('CRC') for index in range(32)}
+        outcomes[30] = cal.CandidateError('slow', reason='slow', bps=285_000_000)
+        result = job.diagnose(outcomes, 30)
+        self.assertEqual(result.reason, 'no_timing')
+        job.recent_crc = False
+        job.reference = cal.CRCError('CRC')
+        outcomes[30] = cal.CandidateError('not ready', reason='link')
+        self.assertEqual(job.diagnose(outcomes, 30).reason, 'no_timing')
+
+    def test_failed_probe_with_new_crc_counts_as_corruption(self):
+        job, _ = self.lan_job(lambda index, seconds: 'unable to receive cookie at server')
+        counters = self.adapter.counters
+        crc = [0]
+
+        def corrupt():
+            crc[0] += 5
+            return dict(counters(), **{'crc:rx_crc': crc[0]})
+
+        with mock.patch.object(self.adapter, 'counters', side_effect=corrupt):
+            with self.assertRaises(cal.CRCError):
+                job.measure(True, 2, self.adapter.address())
+
+    def test_slow_server_is_reported_as_slow_without_blaming_the_cable(self):
+        job, _ = self.lan_job(lambda index, seconds: iperf_result(seconds, bps=285_000_000))
+        with self.assertRaises(cal.Inconclusive) as raised:
+            job.run()
+        self.assertEqual(raised.exception.reason, 'too_slow')
+        self.assertIn('285 Mbit/s', str(raised.exception))
+        self.assertNotIn('cable', str(raised.exception))
+        self.assertIsNone(self.store.load())
+        self.assertEqual((self.adapter.index, self.adapter.lease), (30, False))
+
+    def test_crc_at_every_timing_still_points_at_the_cable(self):
+        job, _ = self.lan_job(lambda index, seconds: iperf_result(seconds))
+        with mock.patch.object(cal, 'verify_measurement',
+                               side_effect=cal.CRCError('New Ethernet CRC corruption')):
+            with self.assertRaises(cal.CRCError) as raised:
+                job.run()
+        self.assertEqual(raised.exception.reason, 'no_timing')
+        self.assertIn('cable', str(raised.exception))
+        self.assertEqual(self.adapter.index, 30)
+
+    def test_crc_with_silent_other_timings_is_not_blamed_on_the_cable(self):
+        job = cal.Job(self.adapter, self.store, '192.168.50.10', 5201, False, mock.Mock())
+        job.reference = cal.CRCError('CRC')
+        outcomes = {index: cal.CandidateError('Traffic timed out at this timing candidate',
+                                              reason='timeout') for index in range(32)}
+        outcomes[3] = cal.CRCError('CRC')
+        result = job.diagnose(outcomes, 30)
+        self.assertIsInstance(result, cal.Inconclusive)
+        self.assertEqual(result.reason, 'unreachable')
+        self.assertNotIn('cable', str(result))
+        self.assertIn('30 other timings', str(result))
+
+    def test_address_lost_after_a_probe_timeout_rejects_only_that_timing(self):
+        job, _ = self.lan_job(lambda index, seconds: cal.CandidateError(
+            'Traffic timed out at this timing candidate', reason='timeout'))
+        lost = cal.CalibrationError('Onboard IPv4 address is unavailable')
+        with mock.patch.object(self.adapter, 'address',
+                               side_effect=[self.adapter.address(), lost]):
+            with self.assertRaises(cal.CandidateError) as raised:
+                job.measure(True, 2, '192.168.50.84')
+        self.assertEqual(raised.exception.reason, 'timeout')
+
+    def test_crc_at_factory_registers_does_not_discard_explicit_default_index(self):
+        job, _ = self.lan_job(self.crc_at(
+            lambda index, seconds, leased: index > 0 or index == -1 and seconds == 30))
+        self.adapter.index = -1
+        self.store.replace('active', profile(0))
+        job.run()
+        self.assertEqual(self.store.load()['index'], 0)
+        self.assertEqual((self.adapter.index, self.adapter.lease), (0, False))
+        self.assertTrue(job.notify.call_args[0][0]['changed'])
+
+    def test_timings_without_a_usable_link_are_not_blamed_on_the_cable(self):
+        job = cal.Job(self.adapter, self.store, '192.168.50.10', 5201, False, mock.Mock())
+        job.reference = cal.CRCError('CRC')
+        outcomes = {index: cal.CandidateError('Ethernet was not ready within 20 seconds: '
+                                              'Ethernet has no IPv4 address yet', reason='link')
+                    for index in range(31)}
+        outcomes[31] = cal.CRCError('CRC')
+        result = job.diagnose(outcomes, 30)
+        self.assertIsInstance(result, cal.Inconclusive)
+        self.assertEqual(result.reason, 'link')
+        self.assertNotIn('cable', str(result))
+        self.assertIn('no IPv4 address', str(result))
+
+    def test_first_probe_waits_out_link_training(self):
+        job, _ = self.lan_job(lambda index, seconds: iperf_result(seconds))
+        calls = []
+        with mock.patch.object(job, 'settle', side_effect=lambda *a: calls.append('settle')), \
+                mock.patch.object(job, 'reachable', side_effect=lambda s: calls.append('probe')
+                                  or (_ for _ in ()).throw(cal.Cancelled('stop'))):
+            with self.assertRaises(cal.Cancelled):
+                job.run()
+        self.assertEqual(calls[:2], ['settle', 'probe'])
+
+    def test_no_route_at_bad_timings_is_a_candidate_failure(self):
+        def outcome(index, seconds):
+            if index < 28:
+                return 'unable to connect to server: No route to host'
+            if index == 30 and seconds == 30 and not self.adapter.commands:
+                self.adapter.crc += 5
+            return iperf_result(seconds)
+
+        job, _ = self.lan_job(outcome)
+        job.run()
+        # 30 failed its full check on CRC, so the clean window is 28-29.
+        self.assertIn(self.store.load()['index'], (28, 29))
+
+    def test_refused_server_stops_before_any_timing_change(self):
+        job, server = self.lan_job(lambda index, seconds: 'unable to connect to server - server '
+                                   'may have stopped running: Connection refused')
+        with self.assertRaises(cal.Inconclusive) as raised:
+            job.run()
+        self.assertEqual(raised.exception.reason, 'unreachable')
+        self.assertEqual((self.adapter.commands, len(server.calls)), ([], 1))
+
+    def test_busy_server_is_retried_without_using_the_budget(self):
+        replies = ['the server is busy running a test. try again later']
+
+        def outcome(index, seconds):
+            return replies.pop() if replies else iperf_result(seconds)
+
+        job, server = self.lan_job(outcome)
+        self.assertEqual(job.test(True, 2, self.adapter.address())['retransmits'], 27)
+        self.assertEqual((len(server.calls), job.traffic_seconds), (2, 2))
+        job.cancel.wait.assert_called_once_with(cal.SERVER_BUSY_WAIT_SECONDS)
+        replies = ['the server is busy running a test. try again later'] * 3
+        with self.assertRaises(cal.Inconclusive) as raised:
+            job.test(True, 2, self.adapter.address())
+        self.assertEqual((raised.exception.reason, job.traffic_seconds), ('busy', 2))
+        replies = ['unable to receive cookie at server: Bad file descriptor']
+        with self.assertRaises(cal.CandidateError) as raised:
+            job.test(True, 2, self.adapter.address())
+        self.assertNotIsInstance(raised.exception, cal.Inconclusive)
 
     def test_no_window_rolls_back_without_saving(self):
         job = self.job()
@@ -556,12 +1021,16 @@ class TransactionTests(unittest.TestCase):
         self.assertFalse(self.adapter.lease)
 
     def test_lan_recalibration_at_saved_timing_reports_unchanged_and_keeps_previous(self):
-        for active, changed in ((profile(21), False), (public_profile(21), True)):
-            with self.subTest(kind=active.get('kind', 'lan')):
+        # Unchanged only when both the saved and the running timing stay the same.
+        cases = ((profile(21), 21, False), (profile(21), 30, True), (public_profile(21), 21, True))
+        for active, runtime, changed in cases:
+            with self.subTest(kind=active.get('kind', 'lan'), runtime=runtime):
                 self.store.replace('active', active)
                 self.store.replace('previous', profile(25))
                 self.adapter = FakeAdapter()
+                self.adapter.index = runtime
                 job = self.job()
+                job.recent_crc = True
                 updates = []
                 original_update = job.update
                 job.update = lambda value: (updates.append(value), original_update(value))
@@ -747,8 +1216,10 @@ class TransactionTests(unittest.TestCase):
         with mock.patch.object(job, 'test', side_effect=lambda reverse, seconds, source:
                                evidence() if seconds == 2 else
                                (_ for _ in ()).throw(cal.CandidateError('congestion'))) as test:
-            with self.assertRaises(cal.CalibrationError):
+            with self.assertRaises(cal.Inconclusive) as raised:
                 job.run()
+        self.assertEqual(raised.exception.reason, 'unverified')
+        self.assertNotIn('cable', str(raised.exception))
         self.assertEqual(self.store.load(), original)
         self.assertEqual(self.adapter.index, 30)
         self.assertEqual(sum(call.args[1] == 30 for call in test.call_args_list), 2)
@@ -788,8 +1259,9 @@ class TransactionTests(unittest.TestCase):
         job.traffic_bytes = 1_000_000_000 * (128 + 128) // 8
         job.check_budget(120, 4)
         job.deadline = 0
-        with self.assertRaisesRegex(cal.CalibrationError, 'time limits'):
+        with self.assertRaises(cal.Inconclusive) as raised:
             job.check_budget(120, 4)
+        self.assertEqual(raised.exception.reason, 'budget')
 
     def test_route_device_must_match_exactly_not_a_name_prefix(self):
         job = self.job()
@@ -945,9 +1417,16 @@ class TransactionTests(unittest.TestCase):
         before = dict(self.adapter.counters(), generation=1)
         corrupt = dict(before, **{'crc:rx_crc': 1})
         with mock.patch.object(service, 'adapters', return_value=[self.adapter]), \
-                mock.patch.object(self.adapter, 'counters', side_effect=[before, corrupt]):
-            worker.status()
-            self.assertEqual(worker.status()['health']['state'], 'corruption')
+                mock.patch.object(self.adapter, 'counters', side_effect=[before, before, corrupt]):
+            with mock.patch.object(service.time, 'monotonic', return_value=100):
+                worker.status()
+            with mock.patch.object(service.time, 'monotonic',
+                                   return_value=100 + cal.HEALTH_SETTLE_SECONDS):
+                worker.status()
+            # After the link-training settle window, new CRC errors are corruption.
+            with mock.patch.object(service.time, 'monotonic',
+                                   return_value=100 + 2 * cal.HEALTH_SETTLE_SECONDS):
+                self.assertEqual(worker.status()['health']['state'], 'corruption')
 
     def test_last_saved_speeds_are_separate_from_live_health(self):
         self.store.replace('active', profile(30))
@@ -1069,6 +1548,18 @@ class PublicRepairTests(unittest.TestCase):
         self.assertFalse(self.worker.result['gigabit_verified'])
         self.assertEqual(self.worker.health.state['state'], 'insufficient_traffic')
         self.assertFalse(self.adapter.lease)
+
+    def test_slow_link_before_a_public_test_reports_the_observed_speed(self):
+        self.adapter.speed = 100
+        with mock.patch.object(self.adapter, 'link_ready', return_value=False), \
+                mock.patch.object(cal, 'adapters', return_value=[self.adapter]), \
+                mock.patch.object(self.job, 'measure') as measure:
+            self.worker.run_job(self.job)
+        measure.assert_not_called()
+        self.assertEqual(self.worker.result['phase'], 'failed')
+        self.assertIn('100 Mb/s', self.worker.result['error'])
+        self.assertNotIn('unavailable', self.worker.result['error'])
+        self.assertEqual(self.store.load(), self.original)
 
     def test_raw_factory_default_does_not_skip_explicit_timing_zero(self):
         self.store.remove_active()
@@ -1930,6 +2421,40 @@ class TimingUXTests(unittest.TestCase):
                 self.assertEqual(slot_bytes(self.store), before)
 
 
+class LinkReportTests(unittest.TestCase):
+    def finished_share(self, address):
+        adapter = FakeAdapter()
+        worker = service.Service(mock.Mock())
+        job = cal.ShareJob(adapter, mock.Mock(), address, worker.update)
+        before = dict(adapter.counters(), generation=1)
+
+        def run():
+            job.last_measurement = {'before': before,
+                                    'after': dict(before, rx_bytes=3_525_000_000),
+                                    'ended': 30, 'evidence': evidence()}
+            worker.update({'phase': 'complete'})
+
+        with mock.patch.object(job, 'run', side_effect=run):
+            worker.run_job(job)
+        return worker
+
+    def test_unresolved_share_completion_does_not_mark_onboard_healthy(self):
+        self.assertEqual(self.finished_share('192.168.50.10').health.state['state'], 'healthy')
+        self.assertEqual(self.finished_share(None).health.state['state'], 'insufficient_traffic')
+
+    def test_status_reports_link_state_from_before_the_operation(self):
+        adapter = FakeAdapter()
+        worker = service.Service(mock.MagicMock())
+        with mock.patch.object(adapter, 'link_state',
+                               return_value={'carrier': True, 'speed_mbps': 100}), \
+                mock.patch.object(adapter, 'link_ready', return_value=False):
+            worker.link_before = service.link_summary(adapter)
+        with mock.patch.object(service, 'adapters', return_value=[]):
+            status = worker.status()
+        self.assertEqual(status['link_before'],
+                         {'carrier': True, 'speed_mbps': 100, 'gigabit_full': False})
+
+
 class HealthTests(unittest.TestCase):
     def test_recovered_link_clears_stale_link_down_without_claiming_healthy(self):
         adapter = FakeAdapter()
@@ -1978,6 +2503,70 @@ class HealthTests(unittest.TestCase):
             health.sample(adapter, 32)
         self.assertEqual(health.state['state'], 'unknown')
 
+    def test_replug_right_after_verified_traffic_is_link_training_not_corruption(self):
+        adapter = FakeAdapter()
+        before = dict(adapter.counters(), generation=1)
+        after = dict(before, rx_bytes=3_525_000_000)
+        crc = next(key for key in after if key.startswith('crc:'))
+        health = cal.Health()
+        with mock.patch.object(adapter, 'carrier_changes', create=True, return_value=4):
+            health.verified(adapter, {'before': before, 'after': after, 'ended': 30,
+                                      'evidence': evidence()})
+        with mock.patch.object(adapter, 'carrier_changes', create=True, return_value=6), \
+                mock.patch.object(adapter, 'counters', return_value=dict(after, **{crc: after[crc] + 4})):
+            health.sample(adapter, 31)
+        self.assertEqual(health.state['state'], 'unknown')
+
+    def test_counters_seeded_without_a_carrier_count_ignore_the_first_window(self):
+        adapter = FakeAdapter()
+        before = dict(adapter.counters(), generation=1)
+        after = dict(before, rx_bytes=3_525_000_000)
+        crc = next(key for key in after if key.startswith('crc:'))
+        health = cal.Health()
+        with mock.patch.object(adapter, 'carrier_changes', create=True, side_effect=OSError(5, 'EIO')):
+            health.verified(adapter, {'before': before, 'after': after, 'ended': 30,
+                                      'evidence': evidence()})
+        with mock.patch.object(adapter, 'carrier_changes', create=True, return_value=6), \
+                mock.patch.object(adapter, 'counters', return_value=dict(after, **{crc: after[crc] + 4})):
+            health.sample(adapter, 31)
+        self.assertNotEqual(health.state['state'], 'corruption')
+
+    def test_crc_counted_while_carrier_reads_fail_cannot_authorize_a_move(self):
+        adapter = FakeAdapter()
+        before = dict(adapter.counters(), generation=1)
+        after = dict(before, rx_bytes=3_525_000_000)
+        crc = next(key for key in after if key.startswith('crc:'))
+        health = cal.Health()
+        with mock.patch.object(adapter, 'carrier_changes', create=True, side_effect=OSError(5, 'EIO')):
+            health.verified(adapter, {'before': before, 'after': after, 'ended': 30,
+                                      'evidence': evidence()})
+            with mock.patch.object(adapter, 'counters', return_value=dict(after, **{crc: after[crc] + 4})):
+                health.sample(adapter, 31)
+        self.assertEqual(health.state['state'], 'corruption')
+        with mock.patch.object(adapter, 'carrier_changes', create=True, return_value=6), \
+                mock.patch.object(adapter, 'counters', return_value=dict(after, **{crc: after[crc] + 4})):
+            health.sample(adapter, 32)
+        self.assertNotIn('generation', health.state)
+        self.assertNotIn('measured_at', health.state)
+
+    def test_intermittent_carrier_read_failures_still_reach_a_verdict(self):
+        adapter = FakeAdapter()
+        counters = dict(adapter.counters(), generation=1)
+        health = cal.Health()
+        reads = iter([6, OSError(5, 'EIO')] * 10)
+
+        def carrier():
+            value = next(reads)
+            if isinstance(value, Exception):
+                raise value
+            return value
+        with mock.patch.object(adapter, 'carrier_changes', create=True, side_effect=carrier):
+            for now in range(0, 200, 10):
+                rx = dict(counters, rx_bytes=counters['rx_bytes'] + now * 100_000_000)
+                with mock.patch.object(adapter, 'counters', return_value=rx):
+                    health.sample(adapter, now)
+        self.assertEqual(health.state['state'], 'healthy')
+
     def test_old_verified_result_does_not_certify_idle_or_changed_adapter(self):
         adapter = FakeAdapter()
         before = dict(adapter.counters(), generation=1)
@@ -1998,11 +2587,12 @@ class HealthTests(unittest.TestCase):
         before = adapter.counters()
         after = dict(before, rx_bytes=cal.MIN_HEALTH_BYTES)
         corrupted = dict(after, **{'crc:rx_crc': 1})
-        with mock.patch.object(adapter, 'counters', side_effect=[before, after, corrupted]):
+        with mock.patch.object(adapter, 'counters', side_effect=[before, before, after, corrupted]):
             health.sample(adapter, 0)
-            health.sample(adapter, 60)
-            self.assertEqual(health.state['state'], 'healthy')
+            health.sample(adapter, cal.HEALTH_SETTLE_SECONDS)
             health.sample(adapter, 65)
+            self.assertEqual(health.state['state'], 'healthy')
+            health.sample(adapter, 70)
         self.assertEqual(health.state['state'], 'corruption')
 
     def test_lifetime_errors_do_not_poison_new_health_window(self):
@@ -2011,16 +2601,64 @@ class HealthTests(unittest.TestCase):
         baseline = adapter.counters()
         baseline['crc:rx_crc'] = 500
         after = dict(baseline, rx_bytes=cal.MIN_HEALTH_BYTES)
-        with mock.patch.object(adapter, 'counters', side_effect=[baseline, after]):
+        with mock.patch.object(adapter, 'counters', side_effect=[baseline, baseline, after]):
             health.sample(adapter, 0)
-            health.sample(adapter, 60)
+            health.sample(adapter, cal.HEALTH_SETTLE_SECONDS)
+            health.sample(adapter, 65)
         self.assertEqual(health.state['state'], 'healthy')
+
+    def test_link_training_crc_after_link_up_or_replug_is_not_corruption(self):
+        adapter = FakeAdapter()
+        health = cal.Health()
+        clean = adapter.counters()
+        noisy = dict(clean, **{'crc:rx_crc': 3})
+        later = dict(clean, **{'crc:rx_crc': 4})
+        worse = dict(clean, **{'crc:rx_crc': 5})
+        # Background sampling is about every 5 s, so one sample can land mid-training
+        # and the training CRC is only seen by the first sample after the window.
+        with mock.patch.object(adapter, 'link_ready', side_effect=[False, True, True, True, True]), \
+                mock.patch.object(adapter, 'counters', side_effect=[clean, clean, noisy, later]):
+            health.sample(adapter, 0)
+            health.sample(adapter, 10)
+            health.sample(adapter, 14)
+            health.sample(adapter, 19)
+            self.assertEqual(health.state['state'], 'unknown')
+            health.sample(adapter, 24)
+        self.assertEqual(health.state['state'], 'corruption')
+
+        # A re-plug between two samples shows only as a carrier change.
+        health = cal.Health()
+        adapter.carrier_changes = mock.Mock(side_effect=[4, 4, 6, 6, 6])
+        with mock.patch.object(adapter, 'counters',
+                               side_effect=[clean, clean, noisy, later, worse]):
+            health.sample(adapter, 0)
+            health.sample(adapter, 30)
+            health.sample(adapter, 35)
+            health.sample(adapter, 40)
+            self.assertEqual(health.state['state'], 'unknown')
+            health.sample(adapter, 45)
+        self.assertEqual(health.state['state'], 'corruption')
+
+    def test_crc_from_before_a_replug_is_not_recent_evidence(self):
+        adapter = FakeAdapter()
+        health = cal.Health()
+        clean = adapter.counters()
+        bad = dict(clean, **{'crc:rx_crc': 9})
+        adapter.carrier_changes = mock.Mock(side_effect=[4, 4, 4, 6])
+        with mock.patch.object(adapter, 'counters', side_effect=[clean, clean, bad, bad]):
+            health.sample(adapter, 0)
+            health.sample(adapter, 10)
+            health.sample(adapter, 15)
+            self.assertEqual(health.state['state'], 'corruption')
+            health.sample(adapter, 20)
+        self.assertEqual(health.state['state'], 'unknown')
 
     def test_no_traffic_and_reset_are_not_healthy(self):
         adapter = FakeAdapter()
         health = cal.Health()
         health.sample(adapter, 0)
-        health.sample(adapter, 60)
+        health.sample(adapter, cal.HEALTH_SETTLE_SECONDS)
+        health.sample(adapter, 65)
         self.assertEqual(health.state['state'], 'insufficient_traffic')
         baseline = dict(adapter.counters(), **{'crc:rx_crc': 5})
         with mock.patch.object(adapter, 'counters', side_effect=[baseline, adapter.counters()]):
@@ -2028,6 +2666,20 @@ class HealthTests(unittest.TestCase):
             health.sample(adapter, 0)
             health.sample(adapter, 60)
         self.assertEqual(health.state['state'], 'unknown')
+
+
+class TrafficAdapter(FakeAdapter):
+    """Counters move with every read, as if each test carried full traffic."""
+
+    def __init__(self):
+        super().__init__()
+        self.moved = 0
+        self.crc = 0
+
+    def counters(self):
+        self.moved += 8_000_000_000
+        return {'rx_bytes': self.moved, 'tx_bytes': self.moved, 'rx_packets': 0,
+                'crc:rx_crc': self.crc}
 
 
 class Clock:
@@ -2083,6 +2735,7 @@ class ShareJobTests(unittest.TestCase):
         self.reading_until = float('inf')
         self.heartbeat = 1
         self.stalled_until_verify = False
+        self.stalled_until = 0
 
     def job(self, address=None):
         job = cal.ShareJob(self.adapter, self.store, address, self.updates.append)
@@ -2096,6 +2749,8 @@ class ShareJobTests(unittest.TestCase):
                 grown = int(seconds * self.adapter.rate) if self.adapter.index in self.adapter.good else 0
                 if self.stalled_until_verify and not any(
                         update.get('phase') == 'share_verifying' for update in self.updates):
+                    grown = 0
+                if self.clock.now < self.stalled_until:
                     grown = 0
                 job.traffic(job.client_bytes + max(grown, self.heartbeat))
             return False
@@ -2132,19 +2787,39 @@ class ShareJobTests(unittest.TestCase):
         self.assertEqual(self.adapter.index, 30)
         self.assertFalse(self.adapter.lease)
         self.assertEqual(self.updates[-1]['window'], [29, 30])
-        self.assertFalse(self.updates[-1]['changed'])
+        # The files are untouched, but the running timing moved from 7 back to 30.
+        self.assertTrue(self.updates[-1]['changed'])
 
-    def test_share_result_upgrades_manual_profile_at_the_same_timing(self):
+    def test_clean_current_timing_is_kept_without_search_or_save(self):
         self.adapter.good = {29, 30}
         self.store.replace('active', {'schema': 3, 'kind': 'manual_unverified',
                                       'identity': self.adapter.identity, 'index': 30,
                                       'manually_set_at': 1_700_000_000})
         self.store.replace('previous', profile(26))
-        previous = slot_bytes(self.store)['previous']
-        self.job().run()
-        self.assertEqual(self.store.load()['kind'], cal.SHARE_KIND)
-        self.assertEqual(slot_bytes(self.store)['previous'], previous)
-        self.assertTrue(self.updates[-1]['changed'])
+        before = self.store.snapshot()
+        job = self.job()
+        job.run()
+        self.assertEqual(self.adapter.commands, [])
+        self.assertEqual(self.store.snapshot(), before)
+        self.assertEqual((self.adapter.index, self.adapter.lease), (30, False))
+        self.assertEqual({key: self.updates[-1][key] for key in ('phase', 'index', 'changed', 'kept')},
+                         {'phase': 'complete', 'index': 30, 'changed': False, 'kept': True})
+        self.assertGreater(self.updates[-1]['receive_bps'], cal.MIN_SHARE_BPS)
+        self.assertIsNotNone(job.last_measurement)
+
+    def test_slow_chosen_timing_is_a_candidate_failure_when_the_share_was_fast(self):
+        self.adapter.rate = 1_000_000
+        self.adapter.good = set(range(32))
+        for fastest, error in ((cal.MIN_SHARE_BPS * 2, cal.CandidateError), (0, cal.Inconclusive)):
+            with self.subTest(fastest=fastest):
+                job = self.job()
+                job.traffic(0)
+                job.fastest = fastest
+                with self.assertRaises(error) as raised:
+                    job.measure_share(30, leased=False)
+                self.assertNotIsInstance(raised.exception, cal.CRCError)
+                self.assertIn(raised.exception.reason, ('slow', 'too_slow'))
+                self.assertNotIn('cable', str(raised.exception))
 
     def test_search_from_broken_timing_stops_at_first_bounded_window(self):
         self.adapter.good = {30, 31, 3, 4, 5, 6, 7}
@@ -2218,6 +2893,21 @@ class ShareJobTests(unittest.TestCase):
         self.assertEqual(self.adapter.commands[-1], 'restore')
         self.assertIsNone(self.store.load())
 
+    def test_timings_without_a_usable_link_are_not_blamed_on_the_cable(self):
+        def ready(cancel, poll=None, require_address=False):
+            if self.adapter.lease and self.adapter.index != 5:
+                raise cal.CandidateError('Ethernet was not ready within 20 seconds: Ethernet '
+                                         'has no IPv4 address yet', reason='link')
+
+        self.adapter.good = set()
+        with mock.patch.object(self.adapter, 'wait_ready', side_effect=ready), \
+                self.assertRaises(cal.Inconclusive) as raised:
+            self.job().run()
+        self.assertEqual(raised.exception.reason, 'no_clean')
+        self.assertNotIn('cable', str(raised.exception))
+        self.assertEqual(self.adapter.index, 30)
+        self.assertIsNone(self.store.load())
+
     def test_broken_current_timing_with_no_bytes_yet_still_searches(self):
         self.heartbeat = 0
         self.adapter.write('set 7')
@@ -2231,6 +2921,27 @@ class ShareJobTests(unittest.TestCase):
         self.job().run()
         self.assertEqual(self.store.load()['index'], 21)
         self.assertTrue(self.updates[-1]['changed'])
+
+    def test_link_training_crc_before_the_baseline_keeps_a_good_current_timing(self):
+        self.adapter.write('set 21')
+        self.adapter.commands.clear()
+        self.adapter.link_noise = 3
+        self.adapter.set_at = self.clock.now
+        self.job().run()
+        self.assertEqual(self.adapter.commands, [])
+        self.assertIsNone(self.store.load())
+        self.assertEqual({key: self.updates[-1][key] for key in ('phase', 'changed', 'kept')},
+                         {'phase': 'complete', 'changed': False, 'kept': True})
+
+    def test_lost_echoes_without_crc_are_not_blamed_on_the_cable(self):
+        self.adapter.good = set(range(30))
+        mock.patch.object(cal, 'icmp_burst', side_effect=lambda *_: 1).start()
+        with self.assertRaises(cal.Inconclusive) as raised:
+            self.job('192.168.50.10').run()
+        self.assertEqual(raised.exception.reason, 'no_clean')
+        self.assertNotIn('cable', str(raised.exception))
+        self.assertEqual((self.adapter.index, self.adapter.lease), (30, False))
+        self.assertIsNone(self.store.load())
 
     def test_echoes_screen_timings_while_backed_off_share_reads_are_stalled(self):
         self.stalled_until_verify = True
@@ -2267,6 +2978,104 @@ class ShareJobTests(unittest.TestCase):
         self.assertEqual(self.adapter.index, 30)
         self.assertIsNone(self.store.load())
 
+    def test_slow_clean_current_timing_is_not_blamed_on_the_cable(self):
+        self.adapter.rate = 10_000_000
+        self.adapter.good = {30}
+        with self.assertRaises(cal.Inconclusive) as raised:
+            self.job().run()
+        self.assertEqual(raised.exception.reason, 'too_slow')
+        self.assertNotIn('cable', str(raised.exception))
+        self.assertEqual((self.adapter.index, self.adapter.lease), (30, False))
+        self.assertIsNone(self.store.load())
+
+    def test_timing_change_during_share_baseline_is_not_kept(self):
+        self.adapter.good = {29, 30}
+        job = self.job()
+        measure = job.measure_share
+
+        def changed(index, leased=True):
+            result = measure(index, leased)
+            self.adapter.generation += 1
+            return result
+
+        with mock.patch.object(job, 'measure_share', side_effect=changed):
+            with self.assertRaisesRegex(cal.CalibrationError, 'timing changed'):
+                job.run()
+        self.assertIsNone(self.store.load())
+
+    def test_slow_share_start_on_a_healthy_nic_keeps_the_timing_and_profile(self):
+        # A NAS spinning up its disks: heartbeats but no data for the first 20 seconds.
+        self.adapter.good = set(range(32))
+        self.stalled_until = self.clock.now + 20
+        self.store.replace('active', profile(30))
+        before = self.store.snapshot()
+        self.job().run()
+        self.assertEqual(self.adapter.commands, [])
+        self.assertEqual(self.store.snapshot(), before)
+        self.assertTrue(self.updates[-1]['kept'])
+
+    def test_stalled_or_slow_share_without_errors_never_starts_a_search(self):
+        self.adapter.good = set(range(32))
+        for name, setup, reason in (
+                ('stalled', lambda: setattr(self, 'stalled_until', float('inf')), 'no_traffic'),
+                ('slow', lambda: (setattr(self, 'stalled_until', 0),
+                                  setattr(self.adapter, 'rate', 10_000_000)), 'too_slow')):
+            with self.subTest(name):
+                setup()
+                with self.assertRaises(cal.Inconclusive) as raised:
+                    self.job().run()
+                self.assertEqual(raised.exception.reason, reason)
+                self.assertNotIn('cable', str(raised.exception))
+                self.assertEqual(self.adapter.commands, [])
+                self.assertIsNone(self.store.load())
+
+    def test_share_that_stops_delivering_during_search_is_not_blamed_on_the_cable(self):
+        # No ping, CRC at the current timing, and the share then delivers nothing while
+        # the add-on keeps reporting the same byte count.
+        self.stalled_until_verify = True
+        self.heartbeat = 0
+        with self.assertRaises(cal.Inconclusive) as raised:
+            self.job().run()
+        self.assertNotIn('cable', str(raised.exception))
+        self.assertEqual((self.adapter.index, self.adapter.lease), (30, False))
+        self.assertIsNone(self.store.load())
+
+    def test_slow_verifications_after_clean_screens_are_not_blamed_on_the_cable(self):
+        job = self.job()
+        with mock.patch.object(job, 'verify', side_effect=cal.CandidateError(
+                'Only 50 Mbit/s at this setting', reason='slow', bps=50_000_000)):
+            with self.assertRaises(cal.Inconclusive) as raised:
+                job.run()
+        self.assertEqual(raised.exception.reason, 'slow_timings')
+        self.assertNotIn('cable', str(raised.exception))
+        self.assertEqual((self.adapter.index, self.adapter.lease), (30, False))
+        self.assertIsNone(self.store.load())
+
+    def test_recent_crc_searches_when_the_share_baseline_is_slow(self):
+        job = self.job()
+        job.recent_crc = True
+        real = job.measure_share
+
+        def measure(index, leased=True):
+            if not leased:
+                raise cal.Inconclusive('The share is too slow to test Ethernet; nothing was changed',
+                                       reason='too_slow')
+            return real(index, leased)
+
+        with mock.patch.object(job, 'measure_share', side_effect=measure):
+            job.run()
+        self.assertEqual(self.store.load()['index'], 21)
+        self.assertEqual(self.updates[-1]['phase'], 'complete')
+
+    def test_recent_crc_searches_even_when_the_share_baseline_is_clean(self):
+        self.adapter.good = {20, 21, 22, 23, 30}
+        job = self.job()
+        job.recent_crc = True
+        job.run()
+        self.assertIn('begin', self.adapter.commands)
+        self.assertEqual(self.updates[-1]['phase'], 'complete')
+        self.assertNotIn('kept', self.updates[-1])
+
     def test_share_profile_validator_rejects_weak_evidence(self):
         self.job().run()
         saved = self.store.load()
@@ -2297,6 +3106,29 @@ class ShareJobTests(unittest.TestCase):
                           {'address': 'nas; reboot'}, {'address': 7}):
                 with self.subTest(extra=extra), self.assertRaises(cal.CalibrationError):
                     worker.request(dict({'version': 1, 'action': 'start', 'backend': 'share'}, **extra))
+            with mock.patch.object(service.threading, 'Thread') as thread:
+                thread.return_value.is_alive.return_value = False
+                worker.health.identity = self.adapter.identity
+                generation = self.adapter.capabilities()['generation']
+                fresh = {'state': 'corruption', 'crc_delta': 3, 'generation': generation,
+                         'measured_at': int(time.time())}
+                mock.patch.object(self.adapter, 'carrier_changes', create=True,
+                                  return_value=4).start()
+                for state, carrier, expected in (
+                        (fresh, 4, True),
+                        (dict(fresh, generation=generation + 1), 4, False),
+                        (dict(fresh, measured_at=int(time.time()) - 600), 4, False),
+                        ({'state': 'corruption', 'crc_delta': 3}, 4, False),
+                        # Replugged after the last health sample: its CRC is stale.
+                        (fresh, 3, False)):
+                    with self.subTest(state=state, carrier=carrier):
+                        worker.health.identity = self.adapter.identity
+                        worker.health.state = state
+                        worker.health.carrier_changes = carrier
+                        worker.request({'version': 1, 'action': 'start', 'backend': 'share'})
+                        self.assertIs(worker.job.recent_crc, expected)
+                worker.request({'version': 1, 'action': 'start', 'backend': 'share'})
+                self.assertFalse(worker.job.recent_crc)
             with mock.patch.object(service.threading, 'Thread') as thread:
                 thread.return_value.is_alive.return_value = True
                 worker.request({'version': 1, 'action': 'start', 'backend': 'share',
