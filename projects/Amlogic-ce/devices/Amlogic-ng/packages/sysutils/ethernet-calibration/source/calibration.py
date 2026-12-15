@@ -917,8 +917,8 @@ class Job:
         except CandidateError as error:
             self.reference = error
             if error.reason == 'timeout':
-                # A dead current timing can time out too; a quick connect tells them apart.
-                self.connect(source)
+                # A dead current timing can time out too; a tiny exchange tells them apart.
+                self.handshake(source)
             if self.recent_crc:
                 return
             if error.reason == 'slow':
@@ -966,17 +966,31 @@ class Job:
             return None
         return measurements
 
-    def connect(self, source):
+    def handshake(self, source):
+        """Check that the server accepts a connection, with a 1 KB iPerf3 test.
+
+        A bare TCP connect sends no iPerf3 cookie, so the server logs "unable to receive
+        cookie" as if something were wrong. Only a failed connection means the server is
+        unreachable: like the connect it replaces, an accepted connection, a busy reply or
+        a test that then stalls at a poor timing shows that the server is up.
+        """
+        arguments = ['iperf3', '-c', self.address, '-p', str(self.port),
+                     '--bind-dev', self.adapter.name, '-B', source, '-J',
+                     '--connect-timeout', '3000', '-n', '1K', '-l', '1K']
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                probe.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
-                                 self.adapter.name.encode() + b'\0')
-                probe.settimeout(3)
-                probe.bind((source, 0))
-                probe.connect((self.address, self.port))
-        except OSError as error:
-            raise Inconclusive('Cannot reach the iPerf3 server; nothing was changed',
-                               reason='unreachable') from error
+            output = run_command(arguments, 8, self.cancel, allow_failure=True)
+        except CandidateError:
+            # Still running after the 3-second connect timeout, so it connected.
+            return
+        try:
+            result = json.loads(output)
+        except ValueError:
+            return
+        error = str(result.get('error') or '') if isinstance(result, dict) else ''
+        # Not "unable to connect stream": that data connection follows an accepted one.
+        if 'unable to connect to server' in error.lower():
+            raise Inconclusive('Cannot reach the iPerf3 server (%s); nothing was changed'
+                               % error, reason='unreachable')
 
     @staticmethod
     def unverified(error):

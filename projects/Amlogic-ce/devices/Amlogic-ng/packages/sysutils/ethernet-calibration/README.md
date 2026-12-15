@@ -104,9 +104,10 @@ sweep, takes about 15 minutes and up to about 17 with a verification retry. Shar
 25-minute limit, inside the add-on's 30-minute share-reader limit.
 
 LAN iPerf3 calibration first runs a 2-second iPerf3 receive test at the current
-timing before `begin` (falling back to a bare TCP connect only if that test
-times out), so a stopped server fails immediately with `reason: unreachable`
-and no timing change. A refused connection is `unreachable`; "server is busy"
+timing before `begin`, so a stopped server fails immediately with
+`reason: unreachable` and no timing change. If that test times out, a 1 KB
+iPerf3 test checks that the server still answers. A bare TCP connect is never
+used, because it makes the server log "unable to receive cookie". A refused connection is `unreachable`; "server is busy"
 is retried twice after 2 s without counting against the traffic budget, then
 reported as `reason: busy`. A timeout or lost route at a candidate timing only
 rejects that timing.

@@ -70,10 +70,18 @@ class IperfServer:
     def __init__(self, adapter, outcome):
         self.adapter, self.outcome = adapter, outcome
         self.calls = []
+        self.handshakes = []
+        self.handshake = {'end': {}}
 
     def __call__(self, arguments, *_, **__):
         if arguments[0] == 'ip':
             return '192.168.50.10 dev eth0'
+        if '-n' in arguments:
+            self.handshakes.append(list(arguments))
+            if isinstance(self.handshake, Exception):
+                raise self.handshake
+            return json.dumps(self.handshake if isinstance(self.handshake, dict)
+                              else {'error': self.handshake})
         seconds = int(arguments[arguments.index('-t') + 1])
         self.calls.append((self.adapter.index, seconds, list(self.adapter.commands)))
         result = self.outcome(self.adapter.index, seconds)
@@ -614,12 +622,64 @@ class TransactionTests(unittest.TestCase):
                 mock.patch.object(cal, 'run_command', return_value='192.168.50.10 dev eth0'), \
                 mock.patch.object(job, 'measure', side_effect=cal.CandidateError(
                     'timed out', reason='timeout')), \
-                mock.patch.object(cal.socket, 'socket') as factory:
-            factory.return_value.__enter__.return_value.connect.side_effect = ConnectionRefusedError()
+                mock.patch.object(cal.socket, 'socket', side_effect=AssertionError('bare connect')), \
+                mock.patch.object(cal, 'run_command', return_value=json.dumps(
+                    {'error': 'unable to connect to server: Connection refused'})) as command:
+            command.side_effect = lambda arguments, *a, **k: (
+                '192.168.50.10 dev eth0' if arguments[0] == 'ip' else command.return_value)
             with self.assertRaises(cal.Inconclusive) as raised:
                 job.run()
         self.assertEqual(raised.exception.reason, 'unreachable')
         self.assertEqual(self.adapter.commands, [])
+
+    def test_server_check_after_a_timeout_is_a_real_iperf3_exchange(self):
+        # A bare TCP connect makes the iPerf3 server log "unable to receive cookie".
+        def timed_out_with_crc(index, seconds):
+            if seconds == 2 and not self.adapter.commands:
+                return cal.CandidateError('Traffic timed out at this timing candidate',
+                                          reason='timeout')
+            return self.crc_at(lambda index, seconds, leased: index >= 26)(index, seconds)
+
+        for handshake, reachable in (({'end': {}}, True),
+                                     ('the server is busy running a test. try again later', True),
+                                     ('unable to receive results from server', True),
+                                     ('unable to connect stream: Connection refused', True),
+                                     # Killed at the deadline, long after the connect timeout.
+                                     (cal.CandidateError('Traffic timed out at this timing candidate',
+                                                         reason='timeout'), True),
+                                     ('unable to connect to server: Connection refused', False),
+                                     ('unable to connect to server - server may have stopped '
+                                      'running or use a different port, firewall issue, etc.: '
+                                      'Connection timed out', False),
+                                     ('unable to connect to server: No route to host', False)):
+            with self.subTest(handshake=handshake):
+                self.store = cal.ProfileStore(tempfile.mkdtemp())
+                job, server = self.lan_job(timed_out_with_crc)
+                job.recent_crc = True
+                server.handshake = handshake
+                with mock.patch.object(cal.socket, 'socket',
+                                       side_effect=AssertionError('bare connect')):
+                    if reachable:
+                        job.run()
+                    else:
+                        with self.assertRaises(cal.Inconclusive) as raised:
+                            job.run()
+                        self.assertEqual(raised.exception.reason, 'unreachable')
+                self.assertEqual(len(server.handshakes), 1)
+                self.assertEqual(server.handshakes[0][server.handshakes[0].index('--bind-dev'):],
+                                 ['--bind-dev', 'eth0', '-B', '192.168.50.84', '-J',
+                                  '--connect-timeout', '3000', '-n', '1K', '-l', '1K'])
+                if reachable:
+                    self.assertLess(self.store.load()['index'], 26)
+                else:
+                    self.assertEqual((self.adapter.index, self.adapter.commands), (30, []))
+                    self.assertIsNone(self.store.load())
+
+    def test_a_clean_first_probe_needs_no_separate_server_check(self):
+        job, server = self.lan_job(lambda index, seconds: iperf_result(seconds))
+        with mock.patch.object(cal.socket, 'socket', side_effect=AssertionError('bare connect')):
+            job.run()
+        self.assertEqual(server.handshakes, [])
 
     def lan_job(self, outcome):
         self.adapter = TrafficAdapter()
@@ -682,9 +742,8 @@ class TransactionTests(unittest.TestCase):
                     return first if len(calls) == 1 else iperf_result(seconds)
 
                 job, server = self.lan_job(outcome)
-                with mock.patch.object(cal.socket, 'socket'):
-                    with self.assertRaises(cal.Inconclusive) as raised:
-                        job.run()
+                with self.assertRaises(cal.Inconclusive) as raised:
+                    job.run()
                 self.assertEqual(raised.exception.reason, reason)
                 self.assertNotIn('cable', str(raised.exception).lower())
                 self.assertEqual((self.adapter.index, self.adapter.commands), (30, []))
