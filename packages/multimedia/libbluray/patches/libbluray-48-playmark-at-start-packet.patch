@@ -10,9 +10,12 @@ whose two marks share its first packet, and its menu is drawn on those
 marks, so after the top menu was called from the feature the menu never
 came back. A mark on the start packet is now ahead unless it is timed
 before the start.
+
+For explicit mark and chapter seeks the requested title time distinguishes
+marks sharing a packet. Keep the stream time for seek notifications.
 ---
- src/libbluray/bluray.c | 20 +++++++++++++++-----
- 1 file changed, 15 insertions(+), 5 deletions(-)
+ src/libbluray/bluray.c | 39 +++++++++++++++++++++++++--------------
+ 1 file changed, 25 insertions(+), 14 deletions(-)
 
 diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
 --- a/src/libbluray/bluray.c
@@ -42,7 +45,15 @@ diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
              bd->next_mark = ii;
              bd->next_mark_pos = pos;
              break;
-@@ -1759,7 +1765,7 @@
+@@ -1753,13 +1759,14 @@
+  */
+
+ static int64_t _seek_internal(BLURAY *bd,
+-                           const NAV_CLIP *clip, uint32_t title_pkt, uint32_t clip_pkt)
++                           const NAV_CLIP *clip, uint32_t title_pkt, uint32_t clip_pkt,
++                           const NAV_MARK *target)
+ {
+     int64_t result;
  
      result = _seek_stream(bd, &bd->st0, clip, clip_pkt);
      if (result >= 0) {
@@ -51,7 +62,7 @@ diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
  
          gc_run(bd->graphics_controller, GC_CTRL_SEEK, 0, NULL);
  
-@@ -1770,14 +1776,16 @@
+@@ -1770,14 +1777,18 @@
          media_time = _update_time_psr_from_stream(bd);
  
          /* emit notification events */
@@ -63,13 +74,70 @@ diff --git a/src/libbluray/bluray.c b/src/libbluray/bluray.c
          _queue_event(bd, BD_EVENT_SEEK, media_time);
          _bdj_event(bd, BDJ_EVENT_SEEK, media_time);
  
-         /* playmark tracking */
+-        /* playmark tracking */
 -        _find_next_playmark(bd);
-+        _find_next_playmark(bd, at_time);
++        /* Explicit marks and chapters can share an access point. Use the
++         * requested title time only for mark tracking. Seek notifications
++         * still describe the stream position. */
++        _find_next_playmark(bd, target ? target->title_time : at_time);
  
          /* reset PG decoder and controller */
          if (bd->graphics_controller) {
-@@ -2644,7 +2652,7 @@
+@@ -1838,7 +1849,7 @@
+         // Find the closest access unit to the requested position
+         clip = nav_time_search(bd->title, (uint32_t)tick, &clip_pkt, &out_pkt);
+
+-        _seek_internal(bd, clip, out_pkt, clip_pkt);
++        _seek_internal(bd, clip, out_pkt, clip_pkt, NULL);
+
+     } else {
+         BD_DEBUG(DBG_BLURAY | DBG_CRIT, "bd_seek_time(%" PRIu64 ") failed\n", tick);
+@@ -1911,7 +1922,7 @@
+             // Find the closest access unit to the requested position
+             clip = nav_chapter_search(bd->title, chapter, &clip_pkt, &out_pkt);
+
+-            _seek_internal(bd, clip, out_pkt, clip_pkt);
++            _seek_internal(bd, clip, out_pkt, clip_pkt, &bd->title->chap_list.mark[chapter]);
+             ret_pos = bd->s_pos; // Update
+         }
+     } else {
+@@ -1974,7 +1985,7 @@
+       clip_pkt = clip->start_pkt;
+       out_pkt  = clip->title_pkt;
+
+-      _seek_internal(bd, clip, out_pkt, clip_pkt);
++      _seek_internal(bd, clip, out_pkt, clip_pkt, NULL);
+
+     } else {
+         BD_DEBUG(DBG_BLURAY | DBG_CRIT, "bd_seek_playitem(%u) failed\n", clip_ref);
+@@ -2000,7 +2011,7 @@
+         // Find the closest access unit to the requested position
+         clip = nav_mark_search(bd->title, mark, &clip_pkt, &out_pkt);
+
+-        _seek_internal(bd, clip, out_pkt, clip_pkt);
++        _seek_internal(bd, clip, out_pkt, clip_pkt, &bd->title->mark_list.mark[mark]);
+
+     } else {
+         BD_DEBUG(DBG_BLURAY | DBG_CRIT, "bd_seek_mark(%u) failed\n", mark);
+@@ -2028,7 +2039,7 @@
+         // Find the closest access unit to the requested position
+         clip = nav_packet_search(bd->title, pkt, &clip_pkt, &out_pkt, &out_time);
+
+-        _seek_internal(bd, clip, out_pkt, clip_pkt);
++        _seek_internal(bd, clip, out_pkt, clip_pkt, NULL);
+     }
+
+     bd_mutex_unlock(&bd->mutex);
+@@ -2094,7 +2105,7 @@
+     // Find the closest access unit to the requested position
+     nav_clip_time_search(bd->st0.clip, tick, &clip_pkt, &out_pkt);
+
+-    _seek_internal(bd, bd->st0.clip, out_pkt, clip_pkt);
++    _seek_internal(bd, bd->st0.clip, out_pkt, clip_pkt, NULL);
+
+     return bd->s_pos;
+ }
+@@ -2644,7 +2655,7 @@
      if (_open_m2ts(bd, &bd->st0)) {
          BD_DEBUG(DBG_BLURAY, "Title %s selected\n", f_name);
  
