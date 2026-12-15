@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 from pathlib import Path
+import errno
 import json
 import sys
 import tempfile
@@ -713,6 +714,23 @@ class TransactionTests(unittest.TestCase):
         saved = self.store.load()
         self.assertLess(saved['index'], 26)
         self.assertNotIn((30, 30, []), server.calls)
+
+    def test_lan_crc_at_the_running_timing_retracts_good_before_the_search(self):
+        job, server = self.lan_job(self.crc_at(lambda index, seconds, leased: index >= 26))
+        seen = []
+        job.on_current_crc = lambda started: seen.append(list(server.calls))
+        job.run()
+        self.assertEqual(seen, [[(30, 2, [])]])
+        self.assertLess(self.store.load()['index'], 26)
+
+    def test_lan_crc_only_at_trial_timings_does_not_retract_good(self):
+        job, server = self.lan_job(self.crc_at(lambda index, seconds, leased: index >= 26))
+        job.recent_crc = True
+        job.reachable = lambda source: setattr(job, 'reference', iperf_result(2))
+        job.on_current_crc = mock.Mock()
+        job.run()
+        self.assertLess(self.store.load()['index'], 26)
+        job.on_current_crc.assert_not_called()
 
     def test_crc_at_current_timing_is_searched_and_retransmits_do_not_block_saving(self):
         job, server = self.lan_job(self.crc_at(
@@ -1523,6 +1541,8 @@ class PublicRepairTests(unittest.TestCase):
         after = dict(before, rx_bytes=payload)
         self.job.last_measurement = {'before': before, 'after': after, 'started': 0,
                                      'ended': 1, 'evidence': {'seconds': seconds}}
+        if state == 'corruption' and self.job.incumbent:
+            self.job.current_crc_seen()
         return {'state': state, 'bytes': payload, 'seconds': seconds,
                 'rate_bps': cal.PUBLIC_RATE, 'crc_delta': int(state == 'corruption')}
 
@@ -1548,6 +1568,22 @@ class PublicRepairTests(unittest.TestCase):
         self.assertFalse(self.worker.result['gigabit_verified'])
         self.assertEqual(self.worker.health.state['state'], 'insufficient_traffic')
         self.assertFalse(self.adapter.lease)
+
+    def test_public_repair_retracts_good_then_clears_the_old_crc_once_repaired(self):
+        self.worker.health.state = {'state': 'healthy', 'crc_delta': 0, 'measured_at': 5}
+        seen = []
+
+        def retract(started):
+            self.worker.health.invalidate()
+            seen.append((list(self.adapter.commands), cal.Health(self.store).report()['state']))
+
+        self.job.on_current_crc = retract
+        self.bad = {0, 1}
+        self.run_job()
+        self.assertEqual(seen[0], ([], 'corruption'))
+        self.assertEqual(self.worker.result['phase'], 'public_complete')
+        self.assertEqual(self.worker.health.report()['state'], 'insufficient_traffic')
+        self.assertEqual(cal.Health(self.store).report(), {'state': 'unknown'})
 
     def test_slow_link_before_a_public_test_reports_the_observed_speed(self):
         self.adapter.speed = 100
@@ -1776,6 +1812,33 @@ class PublicDiagnosticTests(unittest.TestCase):
                 mock.patch.object(cal, 'DiagnosticReceiver', return_value=receiver), \
                 mock.patch.object(self.adapter, 'counters', side_effect=[self.before, self.after, self.after]):
             self.worker.run_job(self.job)
+
+    def test_incumbent_crc_retracts_good_even_if_the_link_then_drops(self):
+        crc_after = dict(self.after, **{'crc:rx_crc': 3})
+        for error, after in ((cal.CRCError('crc while receiving'), self.after), (None, crc_after)):
+            with self.subTest(error=error):
+                receiver = mock.Mock(received=25_000_000, started=None)
+                receiver.run.return_value = 20
+                receiver.run.side_effect = error
+                self.job.on_current_crc = mock.Mock()
+                self.job.incumbent = True
+                with mock.patch.object(cal, 'run_command', return_value='1.1.1.1 dev eth0'), \
+                        mock.patch.object(cal, 'DiagnosticReceiver', return_value=receiver), \
+                        mock.patch.object(self.adapter, 'counters', side_effect=[self.before, after]), \
+                        mock.patch.object(self.adapter, 'link_ready', return_value=False):
+                    with self.assertRaises(cal.CalibrationError):
+                        self.job.measure(3)
+                self.job.on_current_crc.assert_called_once_with(self.job.measure_started)
+                self.job.incumbent = False
+                self.job.on_current_crc.reset_mock()
+                with mock.patch.object(cal, 'run_command', return_value='1.1.1.1 dev eth0'), \
+                        mock.patch.object(cal, 'DiagnosticReceiver', return_value=receiver), \
+                        mock.patch.object(self.adapter, 'counters', side_effect=[self.before, after]):
+                    if error:
+                        self.job.measure(3)
+                    else:
+                        self.assertEqual(self.job.measure(3)['state'], 'corruption')
+                self.job.on_current_crc.assert_not_called()
 
     def test_three_second_screen_requires_real_rate_payload_and_counter_generation(self):
         receiver = mock.Mock(received=3_750_000, started=None)
@@ -2668,6 +2731,220 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(health.state['state'], 'unknown')
 
 
+class StickyHealthTests(unittest.TestCase):
+    """Once Good, health stays Good until a sample window shows CRC errors."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.store = cal.ProfileStore(self.temporary.name)
+        self.adapter = FakeAdapter()
+        self.adapter.carrier_changes = mock.Mock(return_value=4)
+        self.values = dict(self.adapter.counters(), generation=1)
+        self.adapter.counters = lambda: dict(self.values)
+        self.now = 0
+
+    def step(self, health, seconds, received=0, crc=0):
+        self.now += seconds
+        self.values['rx_bytes'] += received
+        self.values['crc:rx_crc'] += crc
+        health.sample(self.adapter, self.now)
+
+    def good_health(self):
+        health = cal.Health(self.store)
+        self.step(health, 0)
+        self.step(health, cal.HEALTH_SETTLE_SECONDS)
+        self.step(health, 61, received=cal.MIN_HEALTH_BYTES)
+        self.assertEqual(health.report()['state'], 'healthy')
+        return health
+
+    def test_before_any_healthy_window_quiet_traffic_reports_insufficient(self):
+        health = cal.Health(self.store)
+        self.step(health, 0)
+        self.step(health, cal.HEALTH_SETTLE_SECONDS)
+        self.step(health, 61)
+        self.assertEqual(health.report()['state'], 'insufficient_traffic')
+
+    def test_quiet_windows_keep_the_last_good_verdict_and_its_time(self):
+        health = self.good_health()
+        measured = health.report()['measured_at']
+        for _ in range(5):
+            self.step(health, 61, received=1024)
+        self.assertEqual(health.state['state'], 'insufficient_traffic')
+        self.assertEqual(health.report()['state'], 'healthy')
+        self.assertEqual(health.report()['measured_at'], measured)
+        self.assertNotIn('persisted_at', health.report())
+
+    def test_crc_in_a_window_replaces_good_until_a_later_healthy_window(self):
+        health = self.good_health()
+        self.step(health, 61, crc=3)
+        self.assertEqual(health.report()['state'], 'corruption')
+        self.assertNotIn('retained', health.report())
+        self.assertEqual(self.store.load(cal.HEALTH_RECORD)['state'], 'corruption')
+        # Quiet windows and a replug after the CRC keep showing it, not "not enough traffic".
+        self.step(health, 61)
+        self.adapter.carrier_changes.return_value = 6
+        self.step(health, 5)
+        self.assertEqual(health.state['state'], 'unknown')
+        self.assertEqual((health.report()['state'], health.report()['retained']), ('corruption', True))
+        restarted = cal.Health(self.store)
+        self.assertIsNone(restarted.good)
+        self.assertEqual(restarted.report()['state'], 'corruption')
+        self.step(health, cal.HEALTH_SETTLE_SECONDS)
+        self.step(health, 61, received=cal.MIN_HEALTH_BYTES)
+        self.assertEqual(health.report()['state'], 'healthy')
+        self.assertEqual(cal.Health(self.store).report()['state'], 'healthy')
+
+    def test_a_failed_save_after_crc_is_retried_and_never_revives_good(self):
+        health = self.good_health()
+        with mock.patch.object(self.store, 'replace', side_effect=OSError(errno.EROFS, 'read-only')), \
+                mock.patch.object(self.store, 'remove', side_effect=OSError(errno.EROFS, 'read-only')):
+            with self.assertLogs('ethernet-calibration', 'DEBUG') as logs:
+                self.step(health, 61, crc=3)
+                health.failed = (health.failed[0] - cal.HEALTH_RETRY_SECONDS, health.failed[1])
+                self.step(health, 61)
+                # Within the retry back-off nothing is attempted.
+                self.step(health, 61)
+        self.assertEqual([record.levelname for record in logs.records
+                          if 'Cannot save' in record.getMessage()], ['ERROR', 'DEBUG'])
+        self.assertTrue(health.unsaved)
+        self.assertEqual(self.store.load(cal.HEALTH_RECORD)['state'], 'healthy')
+        self.step(health, 61)
+        self.assertTrue(health.unsaved)
+        health.failed = (health.failed[0] - cal.HEALTH_RETRY_SECONDS, health.failed[1])
+        self.step(health, 61)
+        self.assertFalse(health.unsaved)
+        self.assertEqual(cal.Health(self.store).report()['state'], 'corruption')
+        # When only the delete works, a restart finds no verdict rather than the old Good.
+        health = self.good_health()
+        with mock.patch.object(self.store, 'replace', side_effect=OSError(errno.ENOSPC, 'full')):
+            self.step(health, 61, crc=3)
+        self.assertIsNone(cal.Health(self.store).verdict)
+
+    def test_crc_seen_again_by_a_job_refreshes_the_error_time(self):
+        health = self.good_health()
+        self.step(health, 61, crc=3)
+        with mock.patch.object(cal.time, 'time', return_value=cal.time.time() + 3 * 86400):
+            health.invalidate()
+            self.assertEqual(cal.Health(self.store).report()['measured_at'], int(cal.time.time()))
+
+    def test_replug_timing_and_adapter_changes_keep_good(self):
+        health = self.good_health()
+        self.adapter.carrier_changes.return_value = 6
+        self.step(health, 5, crc=4)
+        self.assertEqual(health.report()['state'], 'healthy')
+        self.values['generation'] = 2
+        self.step(health, 5)
+        self.assertEqual(health.report()['state'], 'healthy')
+        self.adapter.identity = {'backend': cal.BACKEND, 'mac': 'other'}
+        self.step(health, 5)
+        self.assertEqual(health.report()['state'], 'healthy')
+
+    def test_link_training_crc_after_link_up_keeps_good(self):
+        health = self.good_health()
+        with mock.patch.object(self.adapter, 'link_ready', return_value=False):
+            self.step(health, 5)
+        self.assertEqual(health.report(), {'state': 'link_down'})
+        self.step(health, 5)
+        self.step(health, 2, crc=5)
+        self.step(health, cal.HEALTH_SETTLE_SECONDS)
+        self.assertEqual(health.report()['state'], 'healthy')
+        self.step(health, 61, received=1024)
+        self.assertEqual(health.report()['state'], 'healthy')
+
+    def test_good_survives_a_restart_and_corrupt_records_are_ignored(self):
+        measured = self.good_health().report()
+        restarted = cal.Health(self.store)
+        self.assertEqual(restarted.state, {'state': 'unknown'})
+        self.assertEqual(restarted.report(), measured)
+        for content in (b'{', b'[]', b'{"state": "healthy", "crc_delta": 2, "measured_at": 5}',
+                        b'{"state": "corruption", "crc_delta": 0, "measured_at": 5}',
+                        b'{"state": "healthy", "crc_delta": 0, "measured_at": "5"}'):
+            with self.subTest(content=content):
+                self.store.replace_bytes(cal.HEALTH_RECORD, content)
+                self.assertEqual(cal.Health(self.store).report(), {'state': 'unknown'})
+
+    def test_streaming_refreshes_rewrite_flash_only_every_few_minutes(self):
+        clock = [1000.0]
+        monotonic = mock.patch.object(cal.time, 'monotonic', side_effect=lambda: clock[0])
+        monotonic.start()
+        self.addCleanup(monotonic.stop)
+        with mock.patch.object(cal.time, 'time', return_value=100_000):
+            health = self.good_health()
+        with mock.patch.object(self.store, 'replace', wraps=self.store.replace) as replace:
+            # Wall-clock steps (either way) do not force writes; monotonic time decides.
+            for wall, elapsed in ((99_000, 60), (200_000, 120), (100_000, cal.HEALTH_PERSIST_SECONDS + 1)):
+                clock[0] = 1000.0 + elapsed
+                with mock.patch.object(cal.time, 'time', return_value=wall):
+                    self.step(health, 61, received=cal.MIN_HEALTH_BYTES)
+            self.assertEqual(replace.call_count, 1)
+            self.assertEqual(cal.Health(self.store).report()['measured_at'], 100_000)
+            # A restart counts the loaded record as fresh, so it does not rewrite at once.
+            restarted = cal.Health(self.store)
+            for _ in range(3):
+                restarted.sample(self.adapter, self.now)
+                self.step(restarted, cal.HEALTH_SETTLE_SECONDS)
+                self.step(restarted, 61, received=cal.MIN_HEALTH_BYTES)
+            self.assertEqual(replace.call_count, 1)
+            # A change of verdict is written at once.
+            self.step(restarted, 61, crc=1)
+            self.assertEqual(replace.call_count, 2)
+
+    def test_jobs_retract_good_only_for_crc_at_the_running_timing_on_a_settled_link(self):
+        worker = service.Service(self.store)
+        worker.health = self.good_health()
+        self.assertEqual(worker.current_crc(types.SimpleNamespace(reference={'bps': 1})), False)
+        self.assertTrue(worker.current_crc(types.SimpleNamespace(incumbent_crc=True)))
+        self.assertTrue(worker.current_crc(types.SimpleNamespace(initial_crc=True)))
+        job = mock.Mock(spec=['run', 'adapter', 'last_measurement', 'reference', 'on_current_crc'],
+                        adapter=self.adapter, last_measurement=None,
+                        reference=cal.CRCError('crc at current timing'), on_current_crc=None)
+        job.run.side_effect = cal.Inconclusive('nothing better', reason='unverified')
+        worker.run_job(job)
+        self.assertIsNotNone(worker.health.good)
+        job.on_current_crc = lambda started: worker.health.invalidate()
+        worker.run_job(job)
+        self.assertIsNone(worker.health.good)
+        self.assertEqual(worker.health.report()['state'], 'corruption')
+        self.assertEqual(self.store.load(cal.HEALTH_RECORD)['state'], 'corruption')
+
+    def test_job_crc_retracts_good_only_once_the_link_has_settled(self):
+        worker = service.Service(self.store)
+        worker.thread = None
+        started = []
+        with mock.patch.object(service, 'adapters', return_value=[self.adapter]), \
+                mock.patch.object(service.threading, 'Thread') as thread:
+            thread.return_value.start.side_effect = lambda: started.append(worker.job)
+            # settled at start; not yet settled; settled but a replug the samples have not seen
+            for settle_until, carrier in ((None, 4), (cal.time.monotonic() + 60, 4), (None, 5)):
+                worker.health = self.good_health()
+                worker.health.settle_until = settle_until
+                worker.health.carrier_changes = 4
+                self.adapter.carrier_changes.return_value = carrier
+                worker.job = worker.thread = None
+                worker.request({'version': 1, 'action': 'start', 'backend': 'iperf3',
+                                'address': '192.168.50.10', 'port': 5201})
+                hook = started[-1].on_current_crc
+                now = cal.time.monotonic()
+                with self.subTest(settle_until=settle_until, carrier=carrier):
+                    if settle_until is None and carrier == 4:
+                        hook(None)
+                        self.assertIsNone(worker.health.good)
+                        continue
+                    hook(now)
+                    hook(None)
+                    self.assertIsNotNone(worker.health.good)
+                    # A measurement that began a full settle window after the start counts...
+                    later = max(now + cal.HEALTH_SETTLE_SECONDS, settle_until or 0) + 1
+                    self.adapter.carrier_changes.return_value = carrier + 1
+                    hook(later)
+                    self.assertIsNotNone(worker.health.good)
+                    # ...unless the link went down since the job began.
+                    self.adapter.carrier_changes.return_value = carrier
+                    hook(later)
+                    self.assertIsNone(worker.health.good)
+
+
 class TrafficAdapter(FakeAdapter):
     """Counters move with every read, as if each test carried full traffic."""
 
@@ -2769,6 +3046,32 @@ class ShareJobTests(unittest.TestCase):
         self.assertEqual(self.updates[-1]['phase'], 'complete')
         self.assertTrue(self.updates[-1]['changed'])
         self.assertGreater(self.updates[-1]['receive_bps'], cal.MIN_SHARE_BPS)
+
+    def test_share_baseline_crc_retracts_good_before_any_timing_change(self):
+        job = self.job()
+        seen = []
+        job.on_current_crc = lambda started: seen.append(self.sets())
+        job.run()
+        self.assertEqual(seen, [[]])
+        self.assertEqual(self.store.load()['index'], 21)
+
+    def test_share_baseline_crc_is_timed_from_the_wait_for_the_share(self):
+        job = self.job()
+        started = []
+        job.on_current_crc = started.append
+        job.measure_started = 0.0
+        begun = self.clock.now
+        job.run()
+        self.assertEqual(len(started), 1)
+        self.assertGreaterEqual(started[0], begun)
+
+    def test_share_with_a_clean_running_timing_does_not_retract_good(self):
+        self.adapter.good = {29, 30}
+        self.store.replace('active', profile(30))
+        job = self.job()
+        job.on_current_crc = mock.Mock()
+        job.run()
+        job.on_current_crc.assert_not_called()
 
     def sets(self):
         return [int(command.split()[1]) for command in self.adapter.commands

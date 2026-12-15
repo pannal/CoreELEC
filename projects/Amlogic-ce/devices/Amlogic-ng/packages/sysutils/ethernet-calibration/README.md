@@ -324,9 +324,23 @@ so the first result after link-up takes one extra sample (about 5 seconds).
 A green "No recent packet errors" indication requires
 64 MiB received in a 60-second window; it is not a throughput certification.
 Successful LAN verification seeds that window with its actual receive
-traffic, so the result is visible immediately. Idle traffic ages out normally.
-Counter resets, driver generation, adapter identity and link changes invalidate
-the window. The separate last-test row retains validated saved speed evidence,
+traffic, so the result is visible immediately. Once measured, the green verdict
+stays, with the time it was last measured, until a health window actually shows
+CRC errors. Quiet or low-bitrate periods, counter resets, driver generation,
+adapter identity and link changes restart the window but do not clear it, and it
+is kept in `health.json` beside the profiles so it survives restarts and reboots
+(rewritten at most every 10 minutes while traffic keeps refreshing it). CRC in a
+health window, or at the running timing during a calibration job (only in a
+measurement taken after the link settled and without a link drop since the job
+began), replaces it with a retained "packet errors" verdict, also with its time, that likewise survives quiet periods and restarts
+until a later window is green again. A completed public repair, or a share job
+that could not route to the share, clears that error verdict because the job
+already re-measured the link. CRC seen only at trial timings during a scan
+changes neither verdict. A failed write is retried about once a minute (logged
+once) and never leaves an older green verdict on disk. While the cable is unplugged the row
+shows no link, then returns to the retained verdict. "Not enough traffic"
+appears only while there is no retained verdict. Calibration
+decisions use only the live window, never the retained verdict. The separate last-test row retains validated saved speed evidence,
 not a certification of the current link. Public profiles instead show their
 error-checked type and "Gigabit speed not verified", without invented upload/
 download speeds or immediately green health. Status is sampled on request and
@@ -341,7 +355,7 @@ a delayed status response rather than overwriting the new lifecycle's rows.
 Pressing OK on these informational rows is a no-op: it preserves focus and
 selection rather than navigating or opening another dialog.
 A recovered link clears a stale "No gigabit link" indication on the next
-sample; fresh traffic is still required to establish current health.
+sample; fresh traffic is still required to establish health for the first time.
 
 The service uses a root-only local Unix socket, not a network listener. The
 kernel's root-only `ce_calibration` ABI guards board/PHY/mode identity and

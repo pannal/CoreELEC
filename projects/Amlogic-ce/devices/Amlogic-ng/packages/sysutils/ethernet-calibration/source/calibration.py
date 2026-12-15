@@ -55,6 +55,11 @@ SLOW_PATH = 'The server, or the network between it and this device, may be slowe
 LINK_SETTLE_SECONDS = 1.5
 # Health ignores CRC in any sample window that began within this time after link-up.
 HEALTH_SETTLE_SECONDS = 5
+# The last healthy verdict survives restarts in the profile directory as health.json.
+HEALTH_RECORD = 'health'
+HEALTH_PERSIST_SECONDS = 600
+HEALTH_RETRY_SECONDS = 60
+HEALTH_VERDICT_KEYS = ('state', 'window_seconds', 'crc_delta', 'rx_bytes', 'measured_at')
 # Large echoes give every candidate receive traffic even while the share's TCP is backed off.
 SHARE_PING_COUNT = 100
 SHARE_PING_BYTES = 1400
@@ -472,7 +477,10 @@ class ProfileStore:
             os.close(fd)
 
     def remove_active(self):
-        path = self.directory / 'active.json'
+        self.remove('active')
+
+    def remove(self, name):
+        path = self.directory / (name + '.json')
         if path.exists():
             path.unlink()
             self.sync()
@@ -773,6 +781,12 @@ class Job:
         finally:
             self.update({'activity': None, 'recovery_deadline': None})
 
+    def current_crc_seen(self):
+        """CRC at the timing that was running before the job; the service may retract Good."""
+        hook = getattr(self, 'on_current_crc', None)
+        if hook is not None:
+            hook(getattr(self, 'measure_started', None))
+
     def settle(self, poll=None):
         """Skip link-training CRC noise before taking the baseline."""
         deadline = time.monotonic() + LINK_SETTLE_SECONDS
@@ -825,6 +839,7 @@ class Job:
         if not onboard_route(route, self.adapter.name):
             raise CalibrationError('Server route does not use the onboard adapter')
         before = self.adapter.counters()
+        self.measure_started = time.monotonic()
         arguments = ['iperf3', '-c', self.address, '-p', str(self.port),
                      '--bind-dev', self.adapter.name, '-B', source, '-J',
                      '--connect-timeout', '3000', '-t', str(seconds)]
@@ -898,6 +913,7 @@ class Job:
             self.reference = self.test(True, 2, source)
         except CRCError as error:
             self.reference = error
+            self.current_crc_seen()
         except CandidateError as error:
             self.reference = error
             if error.reason == 'timeout':
@@ -935,6 +951,8 @@ class Job:
                 measurements[direction] = self.test(reverse, 30, source)
         except CandidateError as error:
             self.current_error = error
+            if isinstance(error, CRCError):
+                self.current_crc_seen()
             self.update({'phase': 'verification_failed', 'candidate': index,
                          'candidate_error': str(error)})
             if not isinstance(error, CRCError):
@@ -1357,6 +1375,8 @@ class ShareJob(Job):
     def wait_for_share(self, limit=SHARE_RESUME_SECONDS):
         """Let a backed-off share connection resume before measuring it."""
         before = self.adapter.counters()
+        # CRC caught while waiting belongs to this measurement, not an earlier one.
+        self.measure_started = time.monotonic()
         client = self.client_bytes
         deadline = time.monotonic() + limit
         self.update({'activity': 'connecting'})
@@ -1385,6 +1405,7 @@ class ShareJob(Job):
             result = self.measure_share(index, leased=False)
         except CRCError:
             self.crc_seen = self.incumbent_crc = True
+            self.current_crc_seen()
             return None
         except Inconclusive as error:
             # Fresh CRC at this timing plus a slow share can be the same fault; search.
@@ -1409,7 +1430,7 @@ class ShareJob(Job):
         source = self.adapter.address()
         before = self.adapter.counters()
         client = self.client_bytes
-        started = time.monotonic()
+        started = self.measure_started = time.monotonic()
         while time.monotonic() - started < SHARE_VERIFY_SECONDS:
             if self.cancel.wait(0.2):
                 raise Cancelled('Calibration cancelled')
@@ -1754,6 +1775,8 @@ class DiagnosticReceiver:
 class DiagnosticJob(Job):
     attempt_seconds = PUBLIC_SECONDS
     attempt_payload = PUBLIC_PAYLOAD
+    # Set while measuring the timing that was running before the job.
+    incumbent = False
 
     def receiver(self, source):
         if self.backend == HTTPS_BACKEND:
@@ -1811,22 +1834,27 @@ class DiagnosticJob(Job):
         self.before = self.adapter.counters()
         self.sampled = time.monotonic()
         started = self.sampled
-        self.started = started
+        self.started = self.measure_started = started
         receiver = self.receiver(self.source)
         self.current_receiver = receiver
         try:
             duration = receiver.run()
         except CRCError:
             duration = time.monotonic() - (receiver.started or started)
+            if self.incumbent:
+                # Before any later link or counter check can fail and lose the evidence.
+                self.current_crc_seen()
         finally:
             self.traffic_bytes += receiver.received
             self.current_receiver = None
             self.update({'activity': None})
         after = self.adapter.counters()
         delta = counter_delta(self.before, after)
+        errors = max((value for key, value in delta.items() if key.startswith('crc:')), default=0)
+        if errors and self.incumbent:
+            self.current_crc_seen()
         if not self.adapter.link_ready() or self.adapter.address() != self.source:
             raise CalibrationError('Selected onboard link/address changed')
-        errors = max((value for key, value in delta.items() if key.startswith('crc:')), default=0)
         if delta['rx_bytes'] < receiver.received * .9:
             raise CalibrationError('Error-check traffic did not use the onboard adapter')
         rate = receiver.received * 8 / max(duration, .001)
@@ -1982,10 +2010,15 @@ class PublicRepairJob(DiagnosticJob):
             self.reserve(PUBLIC_SECONDS)
             initial_cap = self.adapter.capabilities()
             self.update({'phase': 'diagnosing'})
-            initial = self.measure()
+            self.incumbent = True
+            try:
+                initial = self.measure()
+            finally:
+                self.incumbent = False
             if initial['state'] != 'corruption':
                 self.update({'phase': 'diagnostic_complete', 'diagnostic': initial})
                 return
+            self.initial_crc = True
             cap = self.adapter.capabilities()
             if (cap['index'] != initial_cap['index'] or cap['lease'] or
                     cap['generation'] != self.last_measurement['after']['generation'] or
@@ -2073,8 +2106,122 @@ class PublicRepairJob(DiagnosticJob):
 
 
 class Health:
-    def __init__(self):
+    """Recent onboard receive evidence, plus the last verdict that outlives it.
+
+    ``state`` is the current window's evidence; jobs and recent-CRC checks use only that.
+    ``verdict`` keeps the last healthy or corrupt window until a later window shows the
+    other. Quiet periods, replugs, timing changes and restarts do not clear it, and
+    ``report()`` shows it to the user.
+    """
+
+    def __init__(self, store=None):
+        self.store = store
+        self.verdict = self.load_verdict()
+        # A loaded record counts as just written, so a restart does not rewrite flash at once.
+        self.persisted = (time.monotonic(), self.verdict['state']) if self.verdict else None
+        self.unsaved = False
+        self.failed = None
         self.reset()
+
+    @property
+    def good(self):
+        return self.verdict if self.verdict is not None and self.verdict['state'] == 'healthy' else None
+
+    @property
+    def state(self):
+        return self._state
+
+    @state.setter
+    def state(self, value):
+        self._state = value
+        if value.get('state') in ('healthy', 'corruption'):
+            self.retain(value)
+
+    def load_verdict(self):
+        if self.store is None:
+            return None
+        try:
+            record = self.store.load(HEALTH_RECORD)
+        except CalibrationError as error:
+            logging.getLogger('ethernet-calibration').warning('Ignoring unreadable Ethernet health record: %s', error)
+            return None
+        if not isinstance(record, dict) or type(record.get('measured_at')) is not int:
+            return None
+        crc = record.get('crc_delta')
+        if not ((record.get('state') == 'healthy' and crc == 0) or
+                (record.get('state') == 'corruption' and (crc is None or type(crc) is int and crc > 0))):
+            return None
+        return {key: record[key] for key in HEALTH_VERDICT_KEYS if key in record}
+
+    def retain(self, value):
+        if value['state'] == 'healthy' and (value.get('crc_delta', 0) != 0 or
+                                            type(value.get('measured_at')) is not int):
+            return
+        verdict = {key: value[key] for key in HEALTH_VERDICT_KEYS if key in value}
+        if type(verdict.get('measured_at')) is not int:
+            verdict['measured_at'] = int(time.time())
+        if verdict['state'] == 'corruption' and not (type(verdict.get('crc_delta')) is int and
+                                                     verdict['crc_delta'] > 0):
+            verdict.pop('crc_delta', None)
+        self.verdict = verdict
+        self.save()
+
+    def invalidate(self):
+        """A job saw CRC at the timing that was running before it: Good no longer holds."""
+        if self.verdict is None or self.verdict['state'] == 'healthy':
+            self.verdict = {'state': 'corruption', 'measured_at': int(time.time())}
+        else:
+            # Errors seen again: show their new time, written now rather than after the throttle.
+            self.verdict = dict(self.verdict, measured_at=int(time.time()))
+            self.unsaved = True
+        self.save()
+
+    def clear_corruption(self):
+        """A calibration finished at a verified timing, so CRC seen before it is out of date."""
+        if self.verdict is not None and self.verdict['state'] == 'corruption':
+            self.verdict = None
+            self.save()
+
+    def save(self):
+        if self.store is None or (self.verdict is None and self.persisted is None):
+            self.unsaved = False
+            return
+        now = time.monotonic()
+        # 'none' is never loaded, but overwrites a stale verdict where a delete could fail.
+        record = self.verdict or {'state': 'none'}
+        state = record['state']
+        # Streaming refreshes the verdict every minute; only rewrite flash every few minutes.
+        if (not self.unsaved and self.persisted is not None and self.persisted[1] == state and
+                now - self.persisted[0] < HEALTH_PERSIST_SECONDS):
+            return
+        if (self.unsaved and self.failed is not None and self.failed[1] == state and
+                now - self.failed[0] < HEALTH_RETRY_SECONDS):
+            return
+        try:
+            self.store.replace(HEALTH_RECORD, record)
+        except OSError as error:
+            # Retried from later samples until it is written; reported once per failure run.
+            self.unsaved = True
+            logger = logging.getLogger('ethernet-calibration')
+            (logger.debug if self.failed is not None else logger.error)(
+                'Cannot save Ethernet health record: %s', error)
+            self.failed = now, state
+            if state != 'healthy':
+                try:
+                    # An older healthy record must not bring Good back after a restart.
+                    self.store.remove(HEALTH_RECORD)
+                except OSError:
+                    pass
+            return
+        self.unsaved = False
+        self.failed = None
+        self.persisted = now, state
+
+    def report(self):
+        """What the user sees: corruption or no link now, else the retained verdict."""
+        if self.state.get('state') in ('corruption', 'link_down') or self.verdict is None:
+            return dict(self.state)
+        return dict(self.verdict, retained=True)
 
     def reset(self):
         self.baseline = None
@@ -2104,6 +2251,8 @@ class Health:
                       'measured_at': int(time.time())}
 
     def sample(self, adapter, now):
+        if self.unsaved:
+            self.save()
         if self.identity is not None and self.identity != adapter.identity:
             self.reset()
         self.identity = adapter.identity
