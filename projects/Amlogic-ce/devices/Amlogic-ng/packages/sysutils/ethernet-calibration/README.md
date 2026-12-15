@@ -56,6 +56,19 @@ counters, and starts with `{"action": "start", "backend": "share", "address":
 "<share IPv4 or null>"}`. When an address is given, `ip route get` must use the
 onboard adapter, otherwise nothing changes (`reason: not_onboard`).
 
+Before any timing change the current timing is measured for 30 s on the share,
+after waiting for the link to settle (so link-training CRC from a recent re-plug
+or timing change is not counted) and up to 60 s for the share to start
+delivering (a NAS may need to spin up its disks). If it shows no CRC errors and passes the rate and onboard
+checks, it is kept: the job completes with `changed: false` and `kept: true`, no
+search runs and the saved profiles are untouched. A working Ethernet port is
+therefore never moved to another timing. Only CRC on the current timing (now, or
+in the service's health window just before the job started) starts the search
+below. A share that stalls or is too slow at a current timing without CRC ends
+as `no_traffic` or `too_slow` with nothing changed, because that says nothing
+about the timing. The one exception is a slow share right after recent CRC on
+the same timing (within 180 seconds): the search then runs.
+
 The search screens from 31 down to 0 and stops at the first bounded clean
 window: two or more adjacent clean timings within one half (0-15 or 16-31) whose
 edges are a rejected timing or the edge of the half. If the saved timing (else
@@ -72,8 +85,17 @@ between (the driver generation must advance), and
 prefer the saved timing. The result is saved as schema 5,
 `kind: share_receive_checked` (receive direction only). Errors carry a `reason`:
 `no_traffic` (the add-on stopped reporting or no bytes arrived), `too_slow`,
-`not_onboard` or `no_timing`; all of them restore the previous timing and keep
-the saved profiles. The share is never written to.
+`not_onboard`, `no_timing` (every failed timing failed on CRC while the share
+kept delivering data, no timing ever screened clean and no ping echoes were lost:
+the only result that suggests checking the cable) or `no_clean` (also used when
+some timings only lacked share data, lost ping echoes or never got a usable link,
+since that cannot be blamed on the cable); all of them restore the previous timing and keep
+the saved profiles. If every timing that passed its quick screen then failed the
+full share check only on speed, the result is `slow_timings`, not a cable warning.
+The kept current timing must
+also keep the same driver index, generation and lease state during its check. A chosen
+timing that is slow after the share was fast elsewhere is treated as a failed
+candidate, not as a slow share. The share is never written to.
 
 On hardware a timing that breaks the link takes about 27 s to screen (link and
 DHCP recovery time out) and a good one about 14 s. A window near the top or
@@ -81,9 +103,14 @@ around the saved timing is found in a few minutes; the worst case, a full
 sweep, takes about 15 minutes and up to about 17 with a verification retry. Share jobs have a
 25-minute limit, inside the add-on's 30-minute share-reader limit.
 
-LAN iPerf3 calibration now opens a 3-second TCP connection to the server on the
-onboard adapter before `begin`, so a stopped server fails immediately with
-`reason: unreachable` and no timing change.
+LAN iPerf3 calibration first runs a 2-second iPerf3 receive test at the current
+timing before `begin`, so a stopped server fails immediately with
+`reason: unreachable` and no timing change. If that test times out, a 1 KB
+iPerf3 test checks that the server still answers. A bare TCP connect is never
+used, because it makes the server log "unable to receive cookie". A refused connection is `unreachable`; "server is busy"
+is retried twice after 2 s without counting against the traffic budget, then
+reported as `reason: busy`. A timeout or lost route at a candidate timing only
+rejects that timing.
 
 ## LAN and public calibration
 Use a known-good cable and gigabit switch, and preferably a wired LAN machine
@@ -129,7 +156,21 @@ recovers (up to 20 seconds after the timing change) and driver application is
 confirmed. Failure is explicit, not a successful restore notification.
 This manual restore wait does not require DHCP or run traffic tests.
 
-LAN calibration scans timing indices 0-31 in separate inversion banks, prefers the
+LAN calibration first checks the current timing: a 2-second probe, then, if that
+was clean, full 30-second send and receive tests. When those pass (at least
+800 Mbps, zero new CRC errors) the current timing is kept unchanged and nothing
+is saved, so a working NIC is never moved to a slower setting. Only CRC errors
+start the scan: in the probe, in the full tests, or in the service's health
+window just before the job (then the short clean probe is not trusted and the
+full tests are skipped). That health evidence only counts when it was measured
+at the same timing (same driver generation and carrier-change count, so a cable
+re-plug just before Start discards it) within the last 180 seconds. If the
+probe or the full tests fail without CRC (too slow, timed out, or the server
+stopped answering) the current timing is kept and the result is inconclusive
+(`too_slow`, `unreachable` or `unverified`). CRC counters are still checked when
+iperf3 times out or prints malformed output, so a probe that fails with new CRC
+errors counts as corruption whatever iperf3 reports, and the scan goes ahead.
+The scan covers timing indices 0-31 in separate inversion banks, prefers the
 widest clean window and selects its lower midpoint when at least three indices
 are clean. A one- or two-index window is also usable: prefer the current timing
 if it is clean, otherwise its lower midpoint. Wider windows always win; ties
@@ -140,7 +181,13 @@ The owned traffic process is terminated before proceeding. Clean-candidate
 final verification still runs for its full required duration.
 Early rejection saves unnecessary traffic, not link or address-recovery
 time. Each setting can still require up to 20 seconds for link/address recovery;
-a complete LAN scan can take several minutes. A coordinated AM6B+ trial took
+a link that is not ready in time is reported as observed (no link, the actual
+speed and duplex, or no IPv4 address yet), not as a cable fault. Status reports
+`link_before`, the link at the start of the last job or control action, so the
+add-on only warns about a slower link after an action that started at gigabit.
+A share job without a resolved share address cannot check the share's route, so
+its traffic leaves onboard health at `insufficient_traffic` rather than healthy.
+A complete LAN scan can take several minutes. A coordinated AM6B+ trial took
 about 12 minutes including both narrow-window verification rounds. The pre-test
 dialog states that estimate and the 25-minute policy limit. No recovery
 or verification gate is shortened merely to make the progress bar finish sooner.
@@ -154,10 +201,36 @@ including between narrow-window verification rounds. DHCP need not restore its
 old address. Source/route/counter identity remains strict within each measurement;
 an address change during traffic is still inconclusive, never a clean result.
 Saving requires at least 800 Mbps both ways,
-zero new CRC errors/retransmissions, and actual onboard interface byte growth.
+zero new CRC errors and actual onboard interface byte growth. TCP
+retransmissions are recorded but not rejected: in the receive direction they
+are counted by the server's sender, and a healthy Linux sender retransmits
+during slow start. Older daemons reject saved profiles with nonzero
+retransmissions, so after a downgrade such a profile is ignored until
+recalibrated.
+If no timing passes the scan the result says why: `too_slow` when the server
+(or the current timing) was below 800 Mbps; the message says the server or the
+network path may be slower than gigabit unless this job already measured a
+gigabit reference, and also says when the current timing
+showed packet errors (then only other timings' speeds count; nothing can be
+chosen without a fast enough timing), `link` when the current timing showed
+packet errors but some other timings never got a usable link,
+`no_timing` (check the cable) only when the current timing and every other
+scanned timing that got a usable link failed on CRC (if CRC was seen but other
+timings got no usable reply from the server, the result is `unreachable`), `no_window` (current timing kept) only when the current
+timing was clean in every test, otherwise `unreachable`. A link that is not
+1 Gb/s full duplex before an internet test starts is reported as observed.
+Failed 30-second verification is `unverified` with neutral
+wording; a reached time/traffic limit is inconclusive (`budget`).
+A current timing that failed its full tests on CRC is excluded from verification
+even if its 2-second scan probe was clean. When the current timing is factory
+(raw -1), the explicit DT default index is still scanned and can be chosen: the
+factory registers captured at boot need not equal that index. If iperf3 times out
+and the link or address is lost while checking for CRC, only that timing is
+rejected; the job continues.
 Verification failure removes that candidate and recomputes the remaining clean
-windows; at most one alternative is attempted, with the verification strength
-required for its remaining window. No verified candidate or insufficient server
+windows; up to two verification attempts run while the budget allows, with the verification strength
+required for its remaining window. If the budget runs out after a failed attempt,
+the result is `unverified`. No verified candidate or insufficient server
 capacity means **no new saved profile**; previous timing/profile are retained.
 Server refusal, identity/route/counter-reset errors and cancellation still abort
 without trying to hide inconclusive measurements.
@@ -205,13 +278,15 @@ profile state. Passing an unchanged current setting does not authorize saving.
 Public evidence cannot turn live health green by itself. Too little traffic, a server that
 ignores the rate, unsupported protocol/authentication, and changed link/source
 or generation are reported honestly.
-LAN jobs allow 320 seconds / 48 GiB, sufficient for a full scan and two narrow
-attempts. Full verification rounds must fit the remaining budget before starting
+LAN jobs allow 320 seconds / 48 GiB: the probe, a full scan and two narrow
+attempts, or the probe, the full current-timing tests, a full scan and
+verification attempts while the budget allows. Full verification rounds must fit the remaining budget before starting
 a candidate; otherwise the result is explicitly inconclusive (use a LAN peer).
 Jobs have a 1500-second policy deadline as well as connection/command deadlines.
 There are no scheduled public tests.
-No alternate IP, port or server is silently tried on failure. Busy/refused,
-unavailable and unsupported-protocol errors are explicit.
+No alternate IP, port or server is silently tried on failure. Refused,
+unavailable and unsupported-protocol errors are explicit; a busy LAN server
+("the server is busy running a test") is retried twice before being reported.
 Scan progress and cancellation stay responsive during timing changes; traffic
 probes wait for an available onboard link/IPv4 after each change.
 Factory-setting/profile transactions already in progress are not cancellable;
@@ -244,12 +319,29 @@ in the UI. An oversized file is refused before any driver/slot change; it requir
 an independent backup and manual removal rather than an unbounded rollback read.
 
 Recent health uses traffic/error deltas, not lifetime CRC totals or the mere
-existence of a profile. A green "No recent packet errors" indication requires
+existence of a profile. A health window that began within 5 seconds of link-up,
+a timing change or a cable re-plug is discarded as link training, not corruption,
+so the first result after link-up takes one extra sample (about 5 seconds).
+A green "No recent packet errors" indication requires
 64 MiB received in a 60-second window; it is not a throughput certification.
 Successful LAN verification seeds that window with its actual receive
-traffic, so the result is visible immediately. Idle traffic ages out normally.
-Counter resets, driver generation, adapter identity and link changes invalidate
-the window. The separate last-test row retains validated saved speed evidence,
+traffic, so the result is visible immediately. Once measured, the green verdict
+stays, with the time it was last measured, until a health window actually shows
+CRC errors. Quiet or low-bitrate periods, counter resets, driver generation,
+adapter identity and link changes restart the window but do not clear it, and it
+is kept in `health.json` beside the profiles so it survives restarts and reboots
+(rewritten at most every 10 minutes while traffic keeps refreshing it). CRC in a
+health window, or at the running timing during a calibration job (only in a
+measurement taken after the link settled and without a link drop since the job
+began), replaces it with a retained "packet errors" verdict, also with its time, that likewise survives quiet periods and restarts
+until a later window is green again. A completed public repair, or a share job
+that could not route to the share, clears that error verdict because the job
+already re-measured the link. CRC seen only at trial timings during a scan
+changes neither verdict. A failed write is retried about once a minute (logged
+once) and never leaves an older green verdict on disk. While the cable is unplugged the row
+shows no link, then returns to the retained verdict. "Not enough traffic"
+appears only while there is no retained verdict. Calibration
+decisions use only the live window, never the retained verdict. The separate last-test row retains validated saved speed evidence,
 not a certification of the current link. Public profiles instead show their
 error-checked type and "Gigabit speed not verified", without invented upload/
 download speeds or immediately green health. Status is sampled on request and
@@ -264,7 +356,7 @@ a delayed status response rather than overwriting the new lifecycle's rows.
 Pressing OK on these informational rows is a no-op: it preserves focus and
 selection rather than navigating or opening another dialog.
 A recovered link clears a stale "No gigabit link" indication on the next
-sample; fresh traffic is still required to establish current health.
+sample; fresh traffic is still required to establish health for the first time.
 
 The service uses a root-only local Unix socket, not a network listener. The
 kernel's root-only `ce_calibration` ABI guards board/PHY/mode identity and

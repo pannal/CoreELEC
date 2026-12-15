@@ -13,13 +13,15 @@ import struct
 import threading
 import time
 
-from calibration import (CalibrationError, Cancelled, CRCError, DiagnosticJob, Health, HTTPS_BACKEND,
+from calibration import (CalibrationError, Cancelled, CRCError, DiagnosticJob, Health, HEALTH_SETTLE_SECONDS,
+                         HTTPS_BACKEND,
                          Inconclusive, Job, ProfileStore, PublicRepairJob, SHARE_BACKEND, SHARE_KIND,
                          ShareJob, adapters, endpoint, validate_profile)
 
 SOCKET_PATH = Path('/run/ethernet-calibration/control')
 BOOT_STATUS = Path('/run/ethernet-calibration-boot.json')
 MAX_MESSAGE = 8192
+RECENT_CRC_SECONDS = 180
 log = logging.getLogger('ethernet-calibration')
 
 
@@ -42,9 +44,18 @@ def commit_boot_status(value):
 def slow_link(adapter):
     state = adapter.link_state()
     if state['carrier'] and state['speed_mbps'] and state['speed_mbps'] < 1000:
-        return ('Ethernet connected at %d Mb/s instead of 1 Gb/s; check the cable and '
-                'switch port' % state['speed_mbps'])
+        return 'Ethernet connected at %d Mb/s instead of 1 Gb/s' % state['speed_mbps']
     return None
+
+
+def link_summary(adapter):
+    """Link state before an operation, so the add-on only warns about changes it caused."""
+    state = adapter.link_state()
+    try:
+        state['gigabit_full'] = adapter.link_ready()
+    except OSError:
+        state['gigabit_full'] = False
+    return state
 
 
 def apply_profile():
@@ -89,9 +100,10 @@ class Service:
         self.thread = None
         self.result = {'phase': 'idle'}
         self.lock = threading.Lock()
-        self.health = Health()
+        self.health = Health(self.store)
         self.current_adapter = None
         self.operation_started = None
+        self.link_before = None
 
     def update(self, result):
         with self.lock:
@@ -125,9 +137,19 @@ class Service:
             log.error('Ethernet calibration failed: %s', error)
             failure('failed', error)
         finally:
-            if self.result.get('phase') == 'complete' and job.last_measurement is not None:
+            if self.current_crc(job) and getattr(job, 'on_current_crc', None) is not None:
+                # Normally already done when the CRC was seen; errors at trial timings do not count.
+                # Without a measurement time this counts only for a link settled at job start.
+                job.on_current_crc(None)
+            unrouted_share = isinstance(job, ShareJob) and job.address is None
+            if (self.result.get('phase') == 'complete' and job.last_measurement is not None and
+                    not unrouted_share):
                 self.health.verified(job.adapter, job.last_measurement)
-            elif self.result.get('phase') == 'public_complete':
+            elif self.result.get('phase') == 'public_complete' or (
+                    self.result.get('phase') == 'complete' and job.last_measurement is not None):
+                # Without the share's address its route was never checked, so its traffic
+                # cannot vouch for onboard health; later onboard samples decide instead.
+                self.health.clear_corruption()
                 self.health.reset()
                 self.health.identity = job.adapter.identity
                 self.health.baseline = job.last_measurement['ended'], job.last_measurement['after']
@@ -151,6 +173,40 @@ class Service:
                     self.health.baseline = job.started, job.before
                     self.sample_health(job.adapter)
 
+    @staticmethod
+    def current_crc(job):
+        return (getattr(job, 'incumbent_crc', False) or getattr(job, 'initial_crc', False) or
+                any(isinstance(getattr(job, name, None), CRCError)
+                    for name in ('reference', 'current_error')))
+
+    def current_crc_hook(self, adapter, settled, carrier_changes):
+        """Retract Good for CRC at the running timing measured on a link that was not training.
+
+        A link that was not yet settled at job start may count for a measurement that began
+        a full settle window later, as long as the link has not gone down since the job began.
+        """
+        settled_from = None if settled else max(time.monotonic() + HEALTH_SETTLE_SECONDS,
+                                                self.health.settle_until or 0)
+
+        def seen(started=None):
+            if carrier_changes is None:
+                return
+            if settled_from is not None and (started is None or started < settled_from):
+                return
+            try:
+                if adapter.carrier_changes() != carrier_changes:
+                    return
+            except (AttributeError, OSError, ValueError):
+                return
+            self.health.invalidate()
+
+        def rebase(carrier):
+            # The job saw the link reconnect and then settle; later CRC is timing evidence again.
+            nonlocal carrier_changes, settled_from
+            carrier_changes, settled_from = carrier, None
+        seen.rebase = rebase
+        return seen
+
     def run_control(self, action, adapter, index=None):
         try:
             self.control(action, adapter, index)
@@ -170,6 +226,8 @@ class Service:
         busy = self.thread is not None and self.thread.is_alive()
         with self.lock:
             result = dict(self.result)
+        if self.link_before is not None:
+            result['link_before'] = dict(self.link_before)
         if busy and self.operation_started is not None:
             result['elapsed_seconds'] = time.monotonic() - self.operation_started
         if busy and result.get('recovery_deadline') is not None:
@@ -269,7 +327,7 @@ class Service:
             result['profile']['traffic_backend'] = valid_profile.get('traffic_backend', 'iperf3')
         if profile_margin is not None:
             result['profile']['margin'] = profile_margin
-        result['health'] = {'state': 'calibrating'} if busy else dict(self.health.state)
+        result['health'] = {'state': 'calibrating'} if busy else self.health.report()
         return result
 
     def request(self, request):
@@ -325,7 +383,33 @@ class Service:
                 self.job = job_type(adapter, self.store, address, port, public, self.update)
             else:
                 raise CalibrationError('Unsupported traffic backend')
+            # CRC seen in the last few minutes at this exact timing (same driver generation)
+            # outweighs one short clean check; older or other-timing CRC does not.
+            state = self.health.state
+            try:
+                generation = adapter.capabilities()['generation']
+            except (OSError, CalibrationError, KeyError):
+                generation = None
+            try:
+                # A replug since the last health sample makes its CRC evidence stale.
+                carrier_changes = adapter.carrier_changes()
+            except (AttributeError, OSError, ValueError):
+                carrier_changes = None
+            self.job.recent_crc = (self.health.identity == adapter.identity and
+                                   state.get('state') == 'corruption' and
+                                   generation is not None and
+                                   state.get('generation') == generation and
+                                   carrier_changes is not None and
+                                   self.health.carrier_changes == carrier_changes and
+                                   time.time() - state.get('measured_at', 0) <= RECENT_CRC_SECONDS)
+            # CRC the job then sees at the running timing retracts the retained Good, unless the
+            # link may still be training (a replug or link-up the health samples have not settled).
+            settled = (self.health.identity == adapter.identity and self.health.baseline is not None and
+                       carrier_changes is not None and self.health.carrier_changes == carrier_changes and
+                       (self.health.settle_until is None or time.monotonic() >= self.health.settle_until))
+            self.job.on_current_crc = self.current_crc_hook(adapter, settled, carrier_changes)
             self.health.reset()
+            self.link_before = link_summary(adapter)
             self.current_adapter = adapter
             self.operation_started = time.monotonic()
             self.update({'phase': 'starting'})
@@ -339,6 +423,7 @@ class Service:
                 raise CalibrationError('Manual timing requires an index from 0 to 31 and explicit consent')
             self.health.reset()
             self.job = None
+            self.link_before = link_summary(adapter)
             self.current_adapter = adapter
             self.operation_started = time.monotonic()
             self.update({'phase': {'clear': 'clearing', 'restore': 'restoring',
@@ -442,7 +527,7 @@ class Service:
                     raise CalibrationError('Saved Ethernet setting was not applied')
                 self.store.save(profile, adapter.identity, lambda: None)
             except (OSError, CalibrationError) as error:
-                # A slower link is usually the cable or switch, not the timing; say so.
+                # A slower link after a timing change is reported as observed.
                 slow = slow_link(adapter)
                 try:
                     adapter.write('profile ' + str(old_index) if old_index >= 0 else 'default')
