@@ -611,6 +611,7 @@ class TransactionTests(unittest.TestCase):
         job = cal.Job(self.adapter, self.store, '192.168.50.10', 5201, False, mock.Mock())
         self.addCleanup(mock.patch.stopall)
         mock.patch.object(cal, 'LINK_SETTLE_SECONDS', 0).start()
+        mock.patch.object(cal, 'RECONNECT_SETTLE_SECONDS', 0).start()
         mock.patch.object(cal, 'adapters', return_value=[self.adapter]).start()
         mock.patch.object(cal, 'run_command', return_value='192.168.50.10 dev eth0').start()
         mock.patch.object(cal.Job, 'reachable').start()
@@ -690,6 +691,7 @@ class TransactionTests(unittest.TestCase):
         server = IperfServer(self.adapter, outcome)
         self.addCleanup(mock.patch.stopall)
         mock.patch.object(cal, 'LINK_SETTLE_SECONDS', 0).start()
+        mock.patch.object(cal, 'RECONNECT_SETTLE_SECONDS', 0).start()
         mock.patch.object(cal, 'adapters', return_value=[self.adapter]).start()
         mock.patch.object(cal, 'run_command', side_effect=server).start()
         return job, server
@@ -706,6 +708,190 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual({key: last[key] for key in ('phase', 'index', 'changed', 'kept')},
                          {'phase': 'complete', 'index': 30, 'changed': False, 'kept': True})
         self.assertIsNotNone(job.last_measurement)
+
+    def reconnecting_lan_job(self, bounces, first=None, crc=5):
+        """Saved timing 30; the listed current-timing checks (by call number) see a reconnect.
+
+        A reconnect adds link-training CRC errors and moves the carrier count, as in
+        pannal's review repro: the IP address, link speed and driver generation stay the same.
+        """
+        carrier = [4]
+
+        def outcome(index, seconds):
+            if len(server.calls) in bounces:
+                carrier[0] += 2
+                self.adapter.crc += crc
+                if first is not None and len(server.calls) == 1:
+                    return first
+            return iperf_result(seconds)
+
+        job, server = self.lan_job(outcome)
+        self.adapter.carrier_changes = lambda: carrier[0]
+        self.store.replace('active', profile(30, self.adapter.identity))
+        self.store.replace('previous', profile(25, self.adapter.identity))
+        return job, server, slot_bytes(self.store)
+
+    def test_a_reconnect_during_the_current_check_is_measured_again_not_scanned(self):
+        job, server, before = self.reconnecting_lan_job({2})
+        job.run()
+        self.assertEqual(slot_bytes(self.store), before)
+        self.assertEqual((self.adapter.index, self.adapter.lease, self.adapter.commands),
+                         (30, False, []))
+        self.assertEqual(server.calls, [(30, 2, []), (30, 30, []), (30, 30, []), (30, 30, [])])
+        last = job.notify.call_args[0][0]
+        self.assertEqual({key: last[key] for key in ('phase', 'index', 'changed', 'kept')},
+                         {'phase': 'complete', 'index': 30, 'changed': False, 'kept': True})
+
+    def test_a_reconnect_during_the_first_probe_is_measured_again(self):
+        for first in (None, cal.CandidateError('Traffic timed out at this timing candidate',
+                                               reason='timeout')):
+            with self.subTest(first=first):
+                job, server, before = self.reconnecting_lan_job({1}, first)
+                job.run()
+                self.assertEqual(slot_bytes(self.store), before)
+                self.assertEqual((self.adapter.index, self.adapter.commands), (30, []))
+                self.assertEqual(server.calls, [(30, 2, []), (30, 2, []), (30, 30, []),
+                                                (30, 30, [])])
+                self.assertEqual(server.handshakes, [])
+
+    def test_reconnects_during_both_current_checks_change_nothing(self):
+        job, server, before = self.reconnecting_lan_job({2, 3})
+        with self.assertRaises(cal.Inconclusive) as raised:
+            job.run()
+        self.assertEqual(raised.exception.reason, 'reconnected')
+        self.assertNotIn('cable', str(raised.exception).lower())
+        self.assertEqual(slot_bytes(self.store), before)
+        self.assertEqual((self.adapter.index, self.adapter.commands), (30, []))
+        self.assertEqual(len(server.calls), 3)
+
+    def assert_nothing_changed(self, job, before):
+        with self.assertRaises(cal.Inconclusive) as raised:
+            job.run()
+        self.assertEqual(raised.exception.reason, 'reconnected')
+        self.assertEqual(slot_bytes(self.store), before)
+        self.assertEqual((self.adapter.index, self.adapter.commands), (30, []))
+        return raised.exception
+
+    def test_another_reconnect_while_settling_changes_nothing(self):
+        job, server, before = self.reconnecting_lan_job({2})
+        settle = job.settle
+
+        def bounce(*args):
+            if self.adapter.carrier_changes() == 6:
+                self.adapter.carrier_changes = lambda: 9
+            return settle(*args)
+
+        job.settle = bounce
+        self.assert_nothing_changed(job, before)
+
+    def test_crc_from_before_a_reconnect_does_not_force_the_scan(self):
+        job, server, before = self.reconnecting_lan_job({1})
+        job.recent_crc = True
+        job.run()
+        self.assertEqual(slot_bytes(self.store), before)
+        self.assertEqual((self.adapter.index, self.adapter.commands), (30, []))
+        self.assertEqual(server.calls, [(30, 2, []), (30, 2, []), (30, 30, []), (30, 30, [])])
+
+    def test_a_link_that_does_not_come_back_after_a_reconnect_changes_nothing(self):
+        job, server, before = self.reconnecting_lan_job({1})
+        job.recent_crc = True
+        ready = job.wait_ready
+
+        def lost(*args, **kwargs):
+            if self.adapter.carrier_changes() != 4:
+                raise cal.CandidateError('Gigabit link did not recover', reason='link')
+            return ready(*args, **kwargs)
+
+        job.wait_ready = lost
+        self.assert_nothing_changed(job, before)
+        self.assertEqual(len(server.calls), 1)
+
+    def test_a_new_address_after_a_reconnect_changes_nothing(self):
+        job, server, before = self.reconnecting_lan_job({2})
+        ready = job.wait_ready
+
+        def renumbered(*args, **kwargs):
+            ready(*args, **kwargs)
+            if self.adapter.carrier_changes() != 4:
+                self.adapter.address = lambda: '192.168.50.77'
+
+        job.wait_ready = renumbered
+        self.assert_nothing_changed(job, before)
+
+    def test_an_inconclusive_check_during_a_reconnect_is_reported_as_the_reconnect(self):
+        job, server, before = self.reconnecting_lan_job({1}, cal.Inconclusive('slow server',
+                                                                              reason='unverified'))
+        error = self.assert_nothing_changed(job, before)
+        self.assertIn('reconnected', str(error))
+
+    def test_reconnect_noise_does_not_retract_good_but_later_crc_does(self):
+        job, server, before = self.reconnecting_lan_job({2})
+        calls = []
+        hook = lambda started: calls.append(started)
+        hook.rebase = lambda carrier: calls.append(('rebase', carrier))
+        job.on_current_crc = hook
+        job.run()
+        self.assertEqual(calls, [('rebase', 6)])
+
+    def test_a_clean_check_with_a_reconnect_rebases_and_later_crc_still_counts(self):
+        # A clean probe that contains a reconnect is retaken without the old-link CRC flag;
+        # genuine CRC in the later receive check still retracts Good and starts the scan.
+        job, server, before = self.reconnecting_lan_job({1}, crc=0)
+        job.recent_crc = True
+        outcome = server.outcome
+
+        def crc_after_retry(index, seconds):
+            if len(server.calls) == 4:
+                self.adapter.crc += 5
+            return outcome(index, seconds)
+
+        server.outcome = crc_after_retry
+        calls = []
+        hook = lambda started: calls.append(started)
+        hook.rebase = lambda carrier: calls.append(('rebase', carrier))
+        job.on_current_crc = hook
+        job.run()
+        self.assertEqual(calls[0], ('rebase', 6))
+        self.assertEqual(len(calls), 2)
+        self.assertIsNotNone(calls[1])
+        self.assertIn('set 0', self.adapter.commands)
+
+    def test_current_timing_crc_without_a_reconnect_still_starts_the_scan(self):
+        job, server, before = self.reconnecting_lan_job(set())
+        outcome = server.outcome
+
+        def crc_once(index, seconds):
+            if len(server.calls) == 2:
+                self.adapter.crc += 5
+            return outcome(index, seconds)
+
+        server.outcome = crc_once
+        job.run()
+        self.assertIn('set 0', self.adapter.commands)
+        self.assertNotEqual(slot_bytes(self.store), before)
+
+    def test_an_unreadable_carrier_count_after_crc_is_measured_again(self):
+        job, server, before = self.reconnecting_lan_job(set())
+        reads = iter([4, OSError(5, 'EIO')])
+
+        def carrier():
+            value = next(reads, 4)
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        outcome = server.outcome
+
+        def crc_once(index, seconds):
+            if len(server.calls) == 1:
+                self.adapter.crc += 5
+            return outcome(index, seconds)
+
+        server.outcome = crc_once
+        self.adapter.carrier_changes = carrier
+        job.run()
+        self.assertEqual(slot_bytes(self.store), before)
+        self.assertEqual((self.adapter.index, self.adapter.commands), (30, []))
 
     def crc_at(self, bad):
         """Outcome that adds CRC errors whenever bad(index, seconds, leased) is true."""
@@ -1580,9 +1766,10 @@ class PublicRepairTests(unittest.TestCase):
         self.store.replace('active', self.original)
         self.store.replace('previous', self.older)
         self.worker = service.Service(self.store)
-        settle = mock.patch.object(cal, 'LINK_SETTLE_SECONDS', 0)
-        settle.start()
-        self.addCleanup(settle.stop)
+        for name in ('LINK_SETTLE_SECONDS', 'RECONNECT_SETTLE_SECONDS'):
+            settle = mock.patch.object(cal, name, 0)
+            settle.start()
+            self.addCleanup(settle.stop)
         self.job = cal.PublicRepairJob(self.adapter, self.store, '1.1.1.1', 5201, True,
                                       self.worker.update)
         self.job.source = self.adapter.address()
@@ -1627,6 +1814,66 @@ class PublicRepairTests(unittest.TestCase):
         self.assertFalse(self.worker.result['gigabit_verified'])
         self.assertEqual(self.worker.health.state['state'], 'insufficient_traffic')
         self.assertFalse(self.adapter.lease)
+
+    def test_public_repair_remeasures_errors_from_a_reconnect(self):
+        before = slot_bytes(self.store)
+        carrier = [4]
+        self.adapter.carrier_changes = lambda: carrier[0]
+        measurement = self.measurement
+
+        def reconnect_once(seconds=20):
+            result = measurement(seconds)
+            if result['state'] == 'corruption' and carrier[0] == 4:
+                carrier[0] = 6
+                self.initial = 'no_errors'
+            return result
+
+        self.measurement = reconnect_once
+        self.run_job()
+        self.assertEqual(slot_bytes(self.store), before)
+        self.assertEqual(self.adapter.commands, [])
+        self.assertEqual(self.worker.result['phase'], 'diagnostic_complete')
+        self.assertEqual(self.worker.result['diagnostic']['state'], 'no_errors')
+
+    def test_public_repair_reconnect_keeps_good_and_reserves_the_second_check(self):
+        carrier = [4]
+        self.adapter.carrier_changes = lambda: carrier[0]
+        self.worker.health.invalidate = mock.Mock()
+        self.job.on_current_crc = self.worker.current_crc_hook(self.adapter, True, 4)
+        measurement = self.measurement
+
+        def reconnect_once(seconds=20):
+            if carrier[0] == 4:
+                # CRC from link training is counted before the carrier count moves.
+                result = measurement(seconds)
+                carrier[0] = 6
+                self.initial = 'no_errors'
+                return result
+            return measurement(seconds)
+
+        self.measurement = reconnect_once
+        self.run_job()
+        self.worker.health.invalidate.assert_not_called()
+        self.assertEqual(self.job.reserved_bytes, 2 * cal.PUBLIC_RATE * cal.PUBLIC_SECONDS // 8)
+        self.assertEqual(self.worker.result['diagnostic']['state'], 'no_errors')
+
+    def test_public_repair_retry_stops_at_the_traffic_limit(self):
+        carrier = [4]
+        self.adapter.carrier_changes = lambda: carrier[0]
+        measurement = self.measurement
+
+        def reconnect(seconds=20):
+            carrier[0] += 2
+            return measurement(seconds)
+
+        self.measurement = reconnect
+        self.job.reserved_bytes = cal.PUBLIC_REPAIR_MAX_BYTES - cal.PUBLIC_RATE * cal.PUBLIC_SECONDS // 8
+        self.run_job()
+        self.assertEqual(self.worker.result['phase'], 'inconclusive')
+        # The limit stops the retry itself, not a second reconnect.
+        self.assertEqual(carrier[0], 6)
+        self.assertLessEqual(self.job.reserved_bytes, cal.PUBLIC_REPAIR_MAX_BYTES)
+        self.assertEqual(self.adapter.commands, [])
 
     def test_public_repair_retracts_good_then_clears_the_old_crc_once_repaired(self):
         self.worker.health.state = {'state': 'healthy', 'crc_delta': 0, 'measured_at': 5}
@@ -2967,6 +3214,17 @@ class StickyHealthTests(unittest.TestCase):
         self.assertEqual(worker.health.report()['state'], 'corruption')
         self.assertEqual(self.store.load(cal.HEALTH_RECORD)['state'], 'corruption')
 
+    def test_job_crc_hook_counts_again_after_the_job_saw_the_link_settle(self):
+        worker = service.Service(self.store)
+        worker.health.invalidate = mock.Mock()
+        self.adapter.carrier_changes.return_value = 6
+        hook = worker.current_crc_hook(self.adapter, True, 4)
+        hook(None)
+        worker.health.invalidate.assert_not_called()
+        hook.rebase(6)
+        hook(None)
+        worker.health.invalidate.assert_called_once_with()
+
     def test_job_crc_retracts_good_only_once_the_link_has_settled(self):
         worker = service.Service(self.store)
         worker.thread = None
@@ -3123,6 +3381,54 @@ class ShareJobTests(unittest.TestCase):
         job.run()
         self.assertEqual(len(started), 1)
         self.assertGreaterEqual(started[0], begun)
+
+    def test_share_baseline_reconnect_is_measured_again_not_searched(self):
+        self.adapter.good = {29, 30}
+        self.store.replace('active', profile(30))
+        before = self.store.snapshot()
+        carrier = [4]
+        counters = self.adapter.counters
+        job = self.job()
+
+        def bounced():
+            started = getattr(job, 'measure_started', None)
+            if carrier[0] == 4 and started is not None and self.clock.now > started + 1:
+                carrier[0] = 6
+                self.adapter.crc += 5
+            return counters()
+
+        self.adapter.counters = bounced
+        self.adapter.carrier_changes = lambda: carrier[0]
+        job.on_current_crc = mock.Mock()
+        job.run()
+        self.assertEqual(self.adapter.commands, [])
+        self.assertEqual(self.store.snapshot(), before)
+        self.assertEqual({key: self.updates[-1][key] for key in ('phase', 'changed', 'kept')},
+                         {'phase': 'complete', 'changed': False, 'kept': True})
+        job.on_current_crc.assert_not_called()
+
+    def test_share_clean_baseline_with_a_reconnect_ignores_crc_from_the_old_link(self):
+        self.adapter.good = {29, 30}
+        self.store.replace('active', profile(30))
+        before = self.store.snapshot()
+        carrier = [4]
+        counters = self.adapter.counters
+        job = self.job()
+        job.recent_crc = True
+
+        def bounced():
+            started = getattr(job, 'measure_started', None)
+            if carrier[0] == 4 and started is not None and self.clock.now > started + 1:
+                carrier[0] = 6
+            return counters()
+
+        self.adapter.counters = bounced
+        self.adapter.carrier_changes = lambda: carrier[0]
+        job.run()
+        self.assertEqual(self.adapter.commands, [])
+        self.assertEqual(self.store.snapshot(), before)
+        self.assertEqual({key: self.updates[-1][key] for key in ('phase', 'changed', 'kept')},
+                         {'phase': 'complete', 'changed': False, 'kept': True})
 
     def test_share_with_a_clean_running_timing_does_not_retract_good(self):
         self.adapter.good = {29, 30}

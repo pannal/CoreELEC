@@ -55,6 +55,8 @@ SLOW_PATH = 'The server, or the network between it and this device, may be slowe
 LINK_SETTLE_SECONDS = 1.5
 # Health ignores CRC in any sample window that began within this time after link-up.
 HEALTH_SETTLE_SECONDS = 5
+# After a reconnect during a check of the current timing, wait as long as health sampling does.
+RECONNECT_SETTLE_SECONDS = HEALTH_SETTLE_SECONDS
 # The last healthy verdict survives restarts in the profile directory as health.json.
 HEALTH_RECORD = 'health'
 HEALTH_PERSIST_SECONDS = 600
@@ -783,13 +785,105 @@ class Job:
 
     def current_crc_seen(self):
         """CRC at the timing that was running before the job; the service may retract Good."""
+        started = getattr(self, 'measure_started', None)
+        if getattr(self, 'deferred_crc', None) is not None:
+            # Inside steady(): reconnect noise must not retract Good, so decide afterwards.
+            if not self.deferred_crc:
+                self.deferred_crc.append(started)
+            return
         hook = getattr(self, 'on_current_crc', None)
         if hook is not None:
-            hook(getattr(self, 'measure_started', None))
+            hook(started)
 
-    def settle(self, poll=None):
+    def carrier_count(self):
+        try:
+            return self.adapter.carrier_changes()
+        except (OSError, ValueError, AttributeError):
+            return None
+
+    def reconnected(self, carrier):
+        """Whether the link dropped and came back since carrier was read."""
+        if carrier is None:
+            return False
+        # An unreadable count cannot rule out a reconnect, so it may not justify a scan.
+        return self.carrier_count() != carrier
+
+    def steady(self, measure, poll=None, before_retry=None):
+        """Measure the timing that was running before the job, without reconnect noise.
+
+        A cable bump or switch-port reset during the measurement adds link-training CRC
+        errors, timeouts or a lost address that say nothing about the timing. Such a result
+        is measured again once the link has settled; a second reconnect, a link that does not
+        come back or a new address stops the job with nothing changed.
+        """
+        unsettled = 'Ethernet reconnected during the check of the current timing'
+        carrier = self.carrier_count()
+        address = self.current_address() if carrier is not None else None
+        for attempt in range(2):
+            self.deferred_crc = []
+            try:
+                try:
+                    result = measure()
+                except Cancelled:
+                    raise
+                except Inconclusive as error:
+                    if error.reason == 'budget' or not self.reconnected(carrier):
+                        raise
+                    self.deferred_crc = []
+                    raise Inconclusive(unsettled + ' (%s); nothing was changed' % error,
+                                       reason='reconnected') from error
+                except CalibrationError as error:
+                    if not self.reconnected(carrier):
+                        raise
+                    failure = error
+                else:
+                    # Even a clean result is retaken: evidence from before the reconnect
+                    # and the service's carrier anchor belong to the link that went away.
+                    if not self.reconnected(carrier):
+                        return result
+                    failure = None
+                # Errors from a reconnect are link training, not evidence against the timing.
+                self.deferred_crc = []
+            finally:
+                crc, self.deferred_crc = self.deferred_crc, None
+                if crc:
+                    saved, self.measure_started = getattr(self, 'measure_started', None), crc[0]
+                    try:
+                        self.current_crc_seen()
+                    finally:
+                        self.measure_started = saved
+            if attempt:
+                raise Inconclusive('Ethernet reconnected during both checks of the current '
+                                   'timing; nothing was changed', reason='reconnected') from failure
+            logging.getLogger('ethernet-calibration').warning(
+                'Ethernet reconnected during the check of the current timing; checking again')
+            # CRC seen just before the job belongs to the link that went away.
+            self.recent_crc = False
+            try:
+                self.wait_ready(poll=poll)
+            except CandidateError as error:
+                raise Inconclusive(unsettled + ' and did not come back; nothing was changed',
+                                   reason='reconnected') from error
+            carrier = self.carrier_count()
+            self.settle(poll, RECONNECT_SETTLE_SECONDS)
+            if carrier is None or self.reconnected(carrier) or self.current_address() != address:
+                raise Inconclusive(unsettled + ' and did not settle on the same address; '
+                                   'nothing was changed', reason='reconnected') from failure
+            rebase = getattr(getattr(self, 'on_current_crc', None), 'rebase', None)
+            if rebase is not None:
+                rebase(carrier)
+            if before_retry is not None:
+                before_retry()
+
+    def current_address(self):
+        try:
+            return self.adapter.address()
+        except (OSError, CalibrationError):
+            return None
+
+    def settle(self, poll=None, seconds=None):
         """Skip link-training CRC noise before taking the baseline."""
-        deadline = time.monotonic() + LINK_SETTLE_SECONDS
+        deadline = time.monotonic() + (LINK_SETTLE_SECONDS if seconds is None else seconds)
         while time.monotonic() < deadline:
             if self.cancel.wait(0.2):
                 raise Cancelled('Calibration cancelled')
@@ -910,7 +1004,7 @@ class Job:
         """
         self.update({'phase': 'checking_server'})
         try:
-            self.reference = self.test(True, 2, source)
+            self.reference = self.steady(lambda: self.test(True, 2, source))
         except CRCError as error:
             self.reference = error
             self.current_crc_seen()
@@ -948,7 +1042,7 @@ class Job:
             for direction, reverse in (('send', False), ('receive', True)):
                 self.update({'phase': 'verifying_' + direction, 'candidate': index,
                              'verification_round': 1, 'verification_rounds': 1})
-                measurements[direction] = self.test(reverse, 30, source)
+                measurements[direction] = self.steady(lambda: self.test(reverse, 30, source))
         except CandidateError as error:
             self.current_error = error
             if isinstance(error, CRCError):
@@ -1414,9 +1508,13 @@ class ShareJob(Job):
         stalls or runs slowly without packet errors says nothing about the timing.
         """
         before = self.adapter.capabilities()
-        try:
+
+        def measure():
             self.wait_for_share(SHARE_BASELINE_WAIT_SECONDS)
-            result = self.measure_share(index, leased=False)
+            return self.measure_share(index, leased=False)
+
+        try:
+            result = self.steady(measure, poll=self.check)
         except CRCError:
             self.crc_seen = self.incumbent_crc = True
             self.current_crc_seen()
@@ -2026,7 +2124,8 @@ class PublicRepairJob(DiagnosticJob):
             self.update({'phase': 'diagnosing'})
             self.incumbent = True
             try:
-                initial = self.measure()
+                initial = self.steady(self.measure,
+                                      before_retry=lambda: self.reserve(PUBLIC_SECONDS))
             finally:
                 self.incumbent = False
             if initial['state'] != 'corruption':

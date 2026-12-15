@@ -199,6 +199,12 @@ class Service:
             except (AttributeError, OSError, ValueError):
                 return
             self.health.invalidate()
+
+        def rebase(carrier):
+            # The job saw the link reconnect and then settle; later CRC is timing evidence again.
+            nonlocal carrier_changes, settled_from
+            carrier_changes, settled_from = carrier, None
+        seen.rebase = rebase
         return seen
 
     def run_control(self, action, adapter, index=None):
