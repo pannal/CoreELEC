@@ -4,6 +4,10 @@
 # Copyright (C) 2009-2016 Stephan Raue (stephan@openelec.tv)
 # Copyright (C) 2016-present Team LibreELEC (https://libreelec.tv)
 
+# Package extraction and the initramfs inherit this process's file creation
+# mask. A private caller umask would prevent non-root services from starting.
+umask 022
+
 unset _CACHE_PACKAGE_LOCAL_DEVICE _CACHE_PACKAGE_LOCAL _CACHE_PACKAGE_GLOBAL _DEBUG_DEPENDS_LIST _DEBUG_PACKAGE_LIST
 
 . config/options ""
@@ -270,6 +274,28 @@ fi
 # Make target dir
 mkdir -p ${TARGET_IMG}
 rm -rf ${TARGET_IMG}/${IMAGE_NAME}.kernel
+
+# The image is owned by root, but dbus.service runs as dbus. A build-user
+# access test (-x) would also pass for a root-only executable in the image.
+check_image_access() {
+  local mode path="${INSTALL}$1"
+  [ ! -L "$path" ] && test "$2" "$path" || die "Missing or unexpected image path: $1"
+  mode=$(stat -c %a -- "$path") || die "Cannot stat image path: $1"
+  (( (8#$mode & $3) == $3 )) || die "Image path $1 has mode $mode, inaccessible to non-root services"
+}
+
+for directory in / /etc /usr /usr/bin /usr/lib /usr/share; do
+  check_image_access "$directory" -d 1
+done
+if [ "${PROJECT}" = "Amlogic-ce" ] && [ "${DEVICE}" = "Amlogic-ng" ]; then
+  for directory in /etc/dbus-1 /usr/share/dbus-1; do
+    check_image_access "$directory" -d 1
+    check_image_access "$directory/system.d" -d 5
+    check_image_access "$directory/system.conf" -f 4
+  done
+  check_image_access /usr/share/dbus-1/system-services -d 5
+  check_image_access /usr/bin/dbus-daemon -f 5
+fi
 
 # Copy kernel to target dir
 cp -PR $(get_install_dir linux)/.image/${KERNEL_TARGET} ${TARGET_IMG}/${IMAGE_NAME}.kernel
