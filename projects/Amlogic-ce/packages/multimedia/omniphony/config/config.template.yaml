@@ -49,10 +49,11 @@
 ##
 ## Kodi keeps, and this file cannot change: the output mode (binaural), the
 ## channel policy (spatial), the decoder bridge, the sample rate, input and
-## output, OSC, head tracking (Kodi has no head tracker) and where an HRTF
-## set's prepared grid is kept. Setting one of them refuses the file, with
-## that reason - unless it only repeats Kodi's own choice: output_mode
-## binaural, a channel_render_mode other than host, brir_head_tracking false.
+## output, OSC and remote control, head tracking (Kodi has no head tracker)
+## and where the prepared grids are kept, an HRTF set's and the built-in
+## set's. Setting one of them refuses the file, with that reason - unless
+## it only repeats Kodi's own choice: output_mode binaural, a
+## channel_render_mode other than host, brir_head_tracking false.
 ##
 ## VALUE NOTES
 ## "Kodi" = the GUI's default, or Kodi's fixed tuning, unless you changed it.
@@ -73,12 +74,13 @@ render:
     ## Custom HRIR (HRTF) SOFA file. Example: "my-hrtf.sofa".
     ## No universal default file; null follows the GUI's Custom HRTF file.
     ## Used only with hrir_source set to sofa. A path alone does not select it.
-    ## A set chosen in the GUI is prepared once for the stream's rate; one
-    ## named here is prepared again at every playback start (seconds on this
-    ## box), so prefer choosing it in the GUI. A free-field set only: a file
-    ## over 144 MB, a set of more than 2^24 samples, or one with fewer than
-    ## three directions is refused (the built-in plays) - those are rooms,
-    ## which belong in brir_sofa_path.
+    ## A set chosen in the GUI is prepared once for the stream's rate, and
+    ## from then on plays from the first moment of playback; one named here
+    ## is prepared again at every playback start (seconds on this box, the
+    ## built-in set playing meanwhile), so prefer choosing it in the GUI.
+    ## A free-field set only: a file over 144 MB, a set of more than 2^24
+    ## samples, or one with fewer than three directions is refused (the
+    ## built-in plays) - those are rooms, which belong in brir_sofa_path.
     hrtf_sofa_path: null
 
     ## Custom Room (BRIR) file. Example: "rooms/my-room.room".
@@ -92,7 +94,9 @@ render:
     ## cache/: that is Kodi's, holds only the two rooms used last, and removes
     ## an older one when a third is chosen, whatever names it here. A room
     ## named here is not prepared again by Kodi when an engine update no
-    ## longer reads it; one chosen in the GUI is.
+    ## longer reads it or it is damaged; one chosen in the GUI is.
+    ## A prepared room plays from the first moment of playback; a SOFA file
+    ## plays once it has loaded, the built-in HRTF standing in until then.
     ## null follows the room prepared from the GUI's Custom Room file.
     ## Used only with hrir_source set to brir. A path alone does not select it.
     ## A 22.2 room that measured its two subwoofers (ITU-R BS.2051 System H,
@@ -147,14 +151,25 @@ render:
     ## The duration cap also applies. This is not output gain or a noise gate.
     brir_tail_floor_db: null
 
+    ## Level of a room's reflections and reverberation against its direct
+    ## sound, in dB. Kodi/engine: 0, the room as measured; Kodi follows "Room
+    ## echo level" for a room chosen in the GUI, and null keeps it; a room
+    ## named only here plays at 0 unless set here; range: -30..6.
+    ## Measured listening rooms are wetter than the synthetic one: -6 brings a
+    ## typical room's centre loudspeaker about 5 dB drier, which keeps
+    ## dialogue clearer. Applies above about 150 Hz, so the direct sound and
+    ## the room's bass stay as measured, and when the room loads, at playback
+    ## start. Used only with a Custom Room (BRIR).
+    brir_room_level_db: null
+
     ## Added distance-dependent high-frequency loss. Kodi/engine: true.
     ## Preserves an existing distance cue; current direct HRIR filter bypasses
     ## distances of 3 metres or less. Independent of "Room simulation".
     ## Set false for HRIR without this added filter. Full BRIR bypasses it.
     air_absorption: null
 
-    ## Diffuse-field equalization folded into prepared HRIR kernels.
-    ## Kodi: true; engine: false. Inherit Kodi to preserve its tonal tuning.
+    ## Diffuse-field equalization folded into prepared HRIR kernels, the bass
+    ## included. Kodi/engine: true. Inherit Kodi to preserve its tonal tuning.
     ## The same EQ is applied to both ears. false is a useful tonal comparison;
     ## neither setting is universally best for every headphone/HRTF pairing.
     ## Full BRIR bypasses this processing.
@@ -238,10 +253,20 @@ render:
 
   ## LEVEL, DECODING, AND OBJECT CONTROLS
 
-  ## Absolute final renderer gain in dB (at most +60).
+  ## Absolute final renderer gain in dB, at most +12 (a higher number plays
+  ## at +12).
   ## Recommended: null: Kodi works it out per stream from "Binaural level" and
   ## the channel count. A number replaces that; it is NOT an offset to it.
   master_gain: null
+
+  ## LFE level in the headphones, in dB over the bass of the other channels.
+  ## Kodi/engine: 10, the level films are mixed for; range: -20..15.
+  ## null follows "LFE level". The LFE is low-passed at 120 Hz first, and
+  ## plays through a 22.2 room's measured subwoofers. Keep 10 with a room
+  ## too: the room file holds the other channels' bass in that room, not the
+  ## LFE, and measured rooms play the LFE about 7 dB over it at 10. Too much
+  ## can lower the overall volume in loud scenes.
+  binaural_lfe_gain_db: null
 
   ## Engine anti-clip reduction with no automatic gain recovery: true or false.
   ## Kodi/engine: false. Preserves Kodi's separate limiter, which releases after
@@ -326,15 +351,17 @@ render:
   placement:
     generic:
       ## sphere, room, or manual. Headphone default when omitted: sphere.
-      ## Recommended: null, preserving native family inheritance and "LFE boost".
+      ## Recommended: null, preserving native family inheritance and the
+      ## LFE's direct route.
       mode: null
       layout:
         ## Optional complete speaker-entry array. Recommended: null.
         ## Replaces this ENTIRE array; it does not edit one existing row by name.
-        ## Kodi supplies LFE and LFE2 rows with spatialize=false and gain_db
-        ## set from "LFE boost".
-        ## Use the speaker-layout schema; preserve both rows and their direct
-        ## routing if changing trim. gain_db is dB, unlike binaural ear_gains.
+        ## Kodi writes no rows: a channel without one keeps the engine's
+        ## choice, which routes LFE and LFE2 directly as the LFE. A row for
+        ## either must say spatialize: false; a row defaults to true, which
+        ## pans the LFE like a main channel. Use the speaker-layout schema.
+        ## The LFE's level is binaural_lfe_gain_db, not a gain_db here.
         speakers: null
 
   ## PANNING BACKENDS AND GENERATOR PARAMETERS
@@ -375,8 +402,8 @@ render:
 ## BRIR:
 ##   Set hrir_source to brir and brir_sofa_path to your room file.
 ##   No separate HRIR or added synthetic room is needed. Output/ear gain and
-##   "LFE boost" still apply. HRIR distance/room/EQ controls are inactive
-##   while the room renders.
+##   "LFE level" still apply; brir_room_level_db dries the room. HRIR
+##   distance/room/EQ controls are inactive while the room renders.
 ##
 ## MORE PARAMETERS
 ##   Other rendering keys of the engine's render section (panning,
