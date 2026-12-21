@@ -2,12 +2,11 @@
 # Copyright (C) 2026-present Team CoreELEC (https://coreelec.org)
 
 PKG_NAME="harletty-bridge"
-PKG_VERSION="df7ad5c289b3ad7659f7bf96ee9b268f0ed49fee"
-PKG_SHA256="7b2387ddac44c9ad4469618da7eda2c9b5a9cd0120649752aeac960daaae5cd5"
-# The sources are Apache-2.0, apart from the DTS decoder (dca), which ports
-# FFmpeg's and is LGPL-2.1-or-later, but the library links bridge_api, spdif
-# and sys from Omniphony, which are GPL-3.0-or-later, so the built bridge is
-# too - as bridge/Cargo.toml states.
+PKG_VERSION="b31278b0d3f0ba17e712802a428557db907cfe22"
+PKG_SHA256="47b543d463a788a8d6c6d892648836c2ed4bf95783357a6f06302c06549f4551"
+# The repository and the built plugins are GPL-3.0-or-later. Code from
+# truehdd and other contributors keeps its Apache-2.0 licence, and the DTS
+# decoder (dca), which ports FFmpeg's, stays LGPL-2.1-or-later.
 PKG_LICENSE="GPL-3.0-or-later"
 PKG_SITE="https://github.com/harletty/harletty-bridge"
 # The fork rather than PKG_SITE. Its parent is the updated main branch, which
@@ -21,16 +20,14 @@ PKG_SITE="https://github.com/harletty/harletty-bridge"
 # library - this package builds the Dolby and DTS plugins, and IAMF stays
 # off - catches a decoder panic rather than letting it end the helper, and
 # sends its own diagnostics to the host at the host's log level, so they reach
-# kodi.log. Two fork commits are retained. One drains what a family plugin
-# still holds at the end of a stream - the Dolby one's E-AC-3 core waiting
-# for the next access unit, while E-AC-3 is still the codec in play, and the
-# DTS one's frames held while it looks for an Auro-3D carrier - drops a held
-# E-AC-3 core when the stream moves to another codec, so that it is never
-# emitted late, and hands the decoded core back from object reconstruction
-# rather than cloning it for every object frame. The other reports a DTS:X
-# extension that never decodes. DTS keeps upstream's room default, which is
-# for speakers: on headphones the renderer now places every family on the
-# sphere.
+# kodi.log. Two fork commits are retained. One drains a held E-AC-3 core,
+# the frames the Auro-3D stage held back and the last complete DTS core at
+# the end of a stream. Upstream now emits complete frames when switching
+# codecs, before the new codec's audio. The fork also hands the decoded core
+# back from object reconstruction rather than cloning it for every object
+# frame. The other commit reports a DTS:X extension that never decodes.
+# DTS keeps upstream's room default for speakers. On headphones the renderer
+# places every family on the sphere.
 #
 # It compiles against the matching Omniphony pin's bridge_api 0.7, the fork's,
 # one minor past upstream's 0.6 for the drain. FFmpeg patches
@@ -59,10 +56,9 @@ PKG_ARCH="aarch64"
 PKG_OMNIPHONY_DIR="/usr/lib/kodi/omniphony"
 
 pre_make_target() {
-  # bridge/Cargo.toml reaches out of its own workspace for bridge_api, spdif
-  # and sys, as `../../Omniphony/omniphony-renderer/...` - upstream's own
-  # comment calls that "the workflow symlink locally and the second checkout in
-  # CI". Relative to ${PKG_BUILD}/bridge that lands in ${BUILD}/build, where
+  # The plugins and the bridge crates under them reach out of the workspace
+  # for bridge_api as `../../Omniphony/omniphony-renderer/bridge_api`.
+  # Relative to a crate in ${PKG_BUILD} that lands in ${BUILD}/build, where
   # both packages are unpacked, so the symlink is all that is missing.
   ln -sfn "$(get_build_dir omniphony)" "${BUILD}/build/Omniphony"
 }

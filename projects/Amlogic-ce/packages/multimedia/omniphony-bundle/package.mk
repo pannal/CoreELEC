@@ -5,11 +5,11 @@ PKG_NAME="omniphony-bundle"
 # The bundle's own release number, not a source pin. It names the tarball the
 # aarch64 pass writes and the GitHub release the arm pass downloads, so a new
 # bundle takes a new number before it is built - see makeinstall_target.
-PKG_VERSION="7"
+PKG_VERSION="8"
 # The uploaded bundle's, which the aarch64 pass writes beside the tarball.
 # Emptied when PKG_VERSION moves on, until that bundle is uploaded: the arm
 # pass then refuses to build rather than download something unchecked.
-PKG_SHA256="9a657dfca7bbc169eb6083816b64c42cd8cb3353215e5f499483f2bc7a1a2828"
+PKG_SHA256="949f35f867f87f5679437337fc972198b398a15f44f8dc10f89e05b44d03463c"
 PKG_LICENSE="GPL-3.0-or-later"
 PKG_SITE="https://github.com/v-lix/CoreELEC"
 PKG_LONGDESC="The 64-bit side of Kodi's binaural codec, built once: the Omniphony engine, its decoder bridges, the helper process and the 64-bit runtime they start with, packed for a 32-bit image."
