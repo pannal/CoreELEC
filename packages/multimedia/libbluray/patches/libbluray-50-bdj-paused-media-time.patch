@@ -1,0 +1,18 @@
+Subject: [PATCH] bdj: keep the media clock stationary at rate zero
+
+Use the same clock for both JMF getters. A disc that compares successive
+media times can otherwise keep requesting pause even after drawing the
+Resume button. Keep the existing base time and rate change handling.
+
+--- a/src/libbluray/bdj/java/org/videolan/media/content/BDHandler.java
++++ b/src/libbluray/bdj/java/org/videolan/media/content/BDHandler.java
+@@ -196,8 +196,3 @@
+     public Time getMediaTime() {
+-        synchronized (this) {
+-            if (state == Started)
+-                return new Time((baseMediaTime + (getTimeBase().getNanoseconds() - baseTime)) / 1000000000.0d);
+-            else
+-                return new Time(baseMediaTime / 1000000000.0d);
+-        }
++        return new Time(getMediaNanoseconds());
+     }
