@@ -5,6 +5,17 @@ default KID is known. Use the existing fMP4 reader's unambiguous track
 metadata, preserving the existing provider and exact ID checks. Keep
 manifest IDs, license-server sessions and other protocols on their
 normal path. Re-evaluate track IDs on period changes.
+
+diff --git a/inputstream.adaptive/changelog.txt b/inputstream.adaptive/changelog.txt
+--- a/inputstream.adaptive/changelog.txt
++++ b/inputstream.adaptive/changelog.txt
+@@ -1,3 +1,6 @@
++v21.5.26-p3i.2
++- Fix startup for ClearKey DASH streams that provide the key ID only in the selected MP4 track.
++
+ v21.5.26-p3i.1
+ - Update to upstream Omega 21.5.26
+ - Retain p3i ClearKey CBCS and playback fixes
 diff --git a/src/Session.cpp b/src/Session.cpp
 --- a/src/Session.cpp
 +++ b/src/Session.cpp
