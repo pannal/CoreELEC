@@ -1,0 +1,181 @@
+Subject: [PATCH] DASH: defer missing ClearKey track IDs until the selected reader opens
+
+Omega can try to open a configured ClearKey session before the track's
+default KID is known. Use the existing fMP4 reader's unambiguous track
+metadata, preserving the existing provider and exact ID checks. Keep
+manifest IDs, license-server sessions and other protocols on their
+normal path. Re-evaluate track IDs on period changes.
+diff --git a/src/Session.cpp b/src/Session.cpp
+--- a/src/Session.cpp
++++ b/src/Session.cpp
+@@ -120,6 +120,7 @@
+   {
+     for (auto& cdmSession : m_cdmSessions)
+     {
++      cdmSession.m_useTrackKid = false;
+       cdmSession.m_cdmSessionStr = nullptr;
+       if (!cdmSession.m_sharedCencSsd)
+       {
+@@ -499,6 +500,21 @@
+           // only if clearkeys are not used (use case e.g. Widevine manifest tested with ClearKey DRM)
+           if (!ExtractStreamProtectionData(sessionPsshset, initData, m_adaptiveTree->m_supportedKeySystems))
+             LOG::Log(LOGERROR, "License data: Cannot extract PSSH/KID data from the stream");
++        }
++      }
++
++      // Some DASH streams signal protection in the MPD but carry the KID
++      // only in the initialization segment. Wait for the selected reader
++      // instead of opening every representation or sharing an empty PSSH.
++      if (defaultKidStr.empty() && licenseType == DRM::KS_CLEARKEY &&
++          m_adaptiveTree->GetTreeType() == adaptive::TreeType::DASH)
++      {
++        const auto& license =
++            CSrvBroker::GetKodiProps().GetDrmConfig(std::string(DRM::KS_CLEARKEY)).license;
++        if (!license.keys.empty() && license.serverUrl.empty())
++        {
++          session.m_useTrackKid = true;
++          continue;
+         }
+       }
+ 
+@@ -600,6 +616,50 @@
+   return true;
+ }
+ 
++bool CSession::PrepareReader(uint16_t index, ISampleReader& reader)
++{
++  if (index >= m_cdmSessions.size())
++    return false;
++
++  auto& session = m_cdmSessions[index];
++  if (session.m_useTrackKid)
++  {
++    const auto& sets = m_adaptiveTree->m_currentPeriod->GetPSSHSets();
++    if (!m_decrypter || index >= sets.size())
++      return false;
++
++    const auto kid = reader.GetDefaultKID();
++    if (kid.size() != 16)
++    {
++      LOG::LogF(LOGERROR, "DASH: no default KID in the MPD or selected track");
++      return false;
++    }
++
++    auto& ssd = session.m_cencSingleSampleDecrypter;
++    if (!ssd)
++    {
++      const auto& protection = sets[index];
++      const auto mode = protection.m_cryptoMode == CryptoMode::NONE ? CryptoMode::AES_CTR
++                                                                   : protection.m_cryptoMode;
++      std::vector<uint8_t> initData;
++      ssd = m_decrypter->CreateSingleSampleDecrypter(initData, {}, kid, protection.m_licenseUrl,
++                                                    false, mode);
++      if (!ssd)
++        return false;
++
++      m_decrypter->GetCapabilities(ssd, kid, protection.media_, session.m_decrypterCaps);
++      session.m_cdmSessionStr = ssd->GetSessionId();
++    }
++    if (!m_decrypter->HasLicenseKey(ssd, kid))
++    {
++      LOG::LogF(LOGERROR, "DASH: selected track KID does not match the session");
++      return false;
++    }
++  }
++  reader.SetDecrypter(session.m_cencSingleSampleDecrypter, session.m_decrypterCaps);
++  return true;
++}
++
+ bool CSession::InitializePeriod(bool isSessionOpened /* = false */)
+ {
+   bool isPsshChanged{true};
+@@ -609,6 +669,10 @@
+   {
+     isPsshChanged =
+         !(m_adaptiveTree->m_currentPeriod->GetPSSHSets() == m_adaptiveTree->m_nextPeriod->GetPSSHSets());
++    // Identical MPDs cannot establish that the next period's track KID is unchanged.
++    if (std::any_of(m_cdmSessions.begin(), m_cdmSessions.end(),
++                    [](const CCdmSession& session) { return session.m_useTrackKid; }))
++      isPsshChanged = true;
+     isReusePssh = !isPsshChanged && m_adaptiveTree->m_nextPeriod->GetEncryptionState() ==
+                                        EncryptionState::ENCRYPTED_DRM;
+     m_adaptiveTree->m_currentPeriod = m_adaptiveTree->m_nextPeriod;
+@@ -1424,7 +1488,8 @@
+       // this happens for HLS case because the m_cdmSessions is updated with OpenStream.
+       // On DEMUX_SPECIALID_STREAMCHANGE event Kodi query all streams by calling GetStream in advance
+       // than OpenStream so there is a higher psshSetPos value and GetSingleSampleDecryptor cannot get a ptr
+-      if (psshSetPos < m_cdmSessions.size() && !GetSingleSampleDecryptor(psshSetPos))
++      if (psshSetPos < m_cdmSessions.size() && !m_cdmSessions[psshSetPos].m_useTrackKid &&
++          !GetSingleSampleDecryptor(psshSetPos))
+       {
+         // If the stream is protected with a unsupported DRM, we have to stop the playback,
+         // since there are no ways to stop playback when Kodi request streams
+diff --git a/src/Session.h b/src/Session.h
+--- a/src/Session.h
++++ b/src/Session.h
+@@ -59,6 +59,9 @@
+    */
+   bool InitializeDRM(bool addDefaultKID = false);
+ 
++  // Finish deferred DASH initialization after parsing the selected MP4 track.
++  bool PrepareReader(uint16_t index, ISampleReader& reader);
++
+   /*! \brief Initialize adaptive tree period
+    *  \param isSessionOpened Set True to kept and re-use the DRM session opened,
+    *         otherwise False to reinitialize the DRM session
+@@ -354,6 +357,7 @@
+     Adaptive_CencSingleSampleDecrypter* m_cencSingleSampleDecrypter{nullptr};
+     const char* m_cdmSessionStr{nullptr};
+     bool m_sharedCencSsd{false};
++    bool m_useTrackKid{false};
+   };
+   std::vector<CCdmSession> m_cdmSessions;
+ 
+diff --git a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -260,8 +260,13 @@
+   }
+ 
+   uint16_t psshSetPos = stream->m_adStream.getRepresentation()->m_psshSetPos;
+-  reader->SetDecrypter(m_session->GetSingleSampleDecryptor(psshSetPos),
+-                       m_session->GetDecrypterCaps(psshSetPos));
++  if (!m_session->PrepareReader(psshSetPos, *reader))
++  {
++    // Match OnGetStream: a missing protected session must stop all streams.
++    reader.reset();
++    m_session->DeleteStreams();
++    return false;
++  }
+ 
+   stream->SetReader(std::move(reader));
+ 
+diff --git a/src/samplereader/FragmentedSampleReader.h b/src/samplereader/FragmentedSampleReader.h
+--- a/src/samplereader/FragmentedSampleReader.h
++++ b/src/samplereader/FragmentedSampleReader.h
+@@ -26,6 +26,13 @@
+   ~CFragmentedSampleReader();
+ 
+   virtual bool Initialize(SESSION::CStream* stream) override;
++  std::vector<uint8_t> GetDefaultKID() const override
++  {
++    // Initialize reads entry zero. A fragment may select a different description.
++    if (m_track->GetSampleDescriptionCount() != 1)
++      return {};
++    return m_defaultKey;
++  }
+   virtual void SetDecrypter(Adaptive_CencSingleSampleDecrypter* ssd,
+                             const DRM::DecrypterCapabilites& dcaps) override;
+ 
+diff --git a/src/samplereader/SampleReader.h b/src/samplereader/SampleReader.h
+--- a/src/samplereader/SampleReader.h
++++ b/src/samplereader/SampleReader.h
+@@ -45,6 +45,8 @@
+ public:
+   virtual ~ISampleReader() = default;
+   virtual bool Initialize(SESSION::CStream* stream) { return true; }
++  // The protected sample description of the selected track, when available.
++  virtual std::vector<uint8_t> GetDefaultKID() const { return {}; }
+   virtual void SetDecrypter(Adaptive_CencSingleSampleDecrypter* ssd,
+                             const DRM::DecrypterCapabilites& dcaps){};
+   /*!
