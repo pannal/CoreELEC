@@ -2,8 +2,8 @@
 # Copyright (C) 2026-present Team CoreELEC (https://coreelec.org)
 
 PKG_NAME="harletty-bridge"
-PKG_VERSION="b31278b0d3f0ba17e712802a428557db907cfe22"
-PKG_SHA256="47b543d463a788a8d6c6d892648836c2ed4bf95783357a6f06302c06549f4551"
+PKG_VERSION="0bb9227efb270189f0ddae4af4f57f365fc2b15e"
+PKG_SHA256="3bacfac838a378ca151fdfa17c0f3654376730a838c9c82263192eabf9170d3c"
 # The repository and the built plugins are GPL-3.0-or-later. Code from
 # truehdd and other contributors keeps its Apache-2.0 licence, and the DTS
 # decoder (dca), which ports FFmpeg's, stays LGPL-2.1-or-later.
