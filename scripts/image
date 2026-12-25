@@ -98,14 +98,15 @@ ORIGIN_URL="$(git remote -v | awk '$1 == "origin" { print $2 }' | head -1 | sed 
 if [ "${OFFICIAL}" = "yes" ]; then
   LIBREELEC_BUILD="official"
 else
+  P3I_STAGE="p3i_T5a_dev"
   if [ ${NON_PERIODIC} ]; then
-    OS_STAGE="p3i_T5"
+    OS_STAGE="${P3I_STAGE}"
     BUILD_NUM="_$(date +%Y%m%d%H%M%S)"
   fi
   if [ -n "${BUILDER_NAME}" ]; then
     LIBREELEC_BUILD="${BUILDER_NAME}"
   else
-    LIBREELEC_BUILD="p3i_T5"
+    LIBREELEC_BUILD="${P3I_STAGE}"
   fi
 fi
 
