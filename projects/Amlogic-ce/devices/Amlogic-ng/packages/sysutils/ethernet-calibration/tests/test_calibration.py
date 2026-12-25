@@ -913,11 +913,64 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual((self.adapter.index, self.adapter.commands), (30, []))
         self.assertEqual(server.calls, [(30, 2, []), (30, 30, [])])
 
-    def test_slow_or_failed_first_probe_without_crc_never_changes_the_timing(self):
+    def test_slow_first_download_gets_one_longer_check_then_both_full_checks(self):
+        job, server = self.lan_job(lambda index, seconds: iperf_result(
+            seconds, bps=790_000_000 if seconds == 2 else 928_000_000))
+        job.run()
+        self.assertEqual(server.calls, [(30, n, []) for n in (2, 5, 30, 30)])
+        commands = [c.args[0] for c in cal.run_command.call_args_list if c.args[0][0] == 'iperf3']
+        self.assertEqual(['-R' in cmd for cmd in commands], [True, True, False, True])
+        self.assertEqual(job.traffic_seconds, 67)
+        self.assertEqual(self.adapter.commands, [])
+        self.assertIsNone(self.store.load())
+
+    def test_slow_retry_reports_last_rate_and_leaves_timing_alone(self):
+        job, server = self.lan_job(lambda index, seconds: iperf_result(
+            seconds, bps=285_000_000 if seconds == 2 else 799_999_999))
+        with self.assertRaises(cal.Inconclusive) as raised:
+            job.run()
+        self.assertEqual(server.calls, [(30, 2, []), (30, 5, [])])
+        self.assertEqual(raised.exception.reason, 'too_slow')
+        self.assertEqual(raised.exception.speed, ('probe', 799_999_999, 800_000_000))
+        self.assertEqual(self.adapter.commands, [])
+        self.assertIsNone(self.store.load())
+
+    def test_recent_crc_skips_slow_start_retry_and_new_crc_on_retry_is_evidence(self):
+        for recent in (True, False):
+            def slow(index, seconds):
+                if seconds == 5:
+                    self.adapter.crc += 1
+                return iperf_result(seconds, bps=500_000_000)
+            job, server = self.lan_job(slow)
+            job.recent_crc = recent
+            job.reachable(self.adapter.address())
+            self.assertEqual([s for _, s, _ in server.calls], [2] if recent else [2, 5])
+            self.assertEqual(isinstance(job.reference, cal.CRCError), not recent)
+
+    def test_slow_full_check_reports_direction_and_never_retries(self):
+        for direction, count in (('send', 2), ('receive', 3)):
+            job, server = self.lan_job(lambda index, seconds: iperf_result(
+                seconds, bps=528_000_000 if len(server.calls) == count else 900_000_000))
+            with self.assertRaises(cal.Inconclusive) as raised:
+                job.run()
+            self.assertEqual(raised.exception.speed, (direction, 528_000_000, 800_000_000))
+            self.assertEqual(len(server.calls), count)
+            self.assertEqual(self.adapter.commands, [])
+
+    def test_timeout_during_longer_retry_still_checks_server_and_stops(self):
+        job, server = self.lan_job(lambda index, seconds: iperf_result(seconds, bps=410_000_000)
+                                   if seconds == 2 else cal.CandidateError('timeout', reason='timeout'))
+        with self.assertRaises(cal.Inconclusive) as raised:
+            job.run()
+        self.assertEqual(raised.exception.reason, 'unreachable')
+        self.assertEqual([s for _, s, _ in server.calls], [2, 5])
+        self.assertEqual(len(server.handshakes), 1)
+        self.assertEqual(self.adapter.commands, [])
+
+    def test_failed_first_probe_without_crc_never_changes_the_timing(self):
         # A NAS waking up, a slow server or a broken test is not timing evidence, even if
         # the server would be fast again by the time a scan ran.
-        for first, reason in ((iperf_result(2, bps=285_000_000), 'too_slow'),
-                              (cal.CandidateError('Traffic timed out at this timing candidate',
+        for first, reason in ((cal.CandidateError('Traffic timed out at this timing candidate',
                                                   reason='timeout'), 'unreachable'),
                               ('unable to receive parameters from server', 'unverified')):
             with self.subTest(reason=reason):
@@ -3652,6 +3705,7 @@ class ShareJobTests(unittest.TestCase):
         with self.assertRaises(cal.Inconclusive) as raised:
             self.job().run()
         self.assertEqual(raised.exception.reason, 'too_slow')
+        self.assertEqual(raised.exception.speed, ('share', 80_000_000, 200_000_000))
         self.assertNotIn('cable', str(raised.exception))
         self.assertEqual((self.adapter.index, self.adapter.lease), (30, False))
         self.assertIsNone(self.store.load())
@@ -3715,6 +3769,7 @@ class ShareJobTests(unittest.TestCase):
             with self.assertRaises(cal.Inconclusive) as raised:
                 job.run()
         self.assertEqual(raised.exception.reason, 'slow_timings')
+        self.assertEqual(raised.exception.speed, ('share', 50_000_000, 200_000_000))
         self.assertNotIn('cable', str(raised.exception))
         self.assertEqual((self.adapter.index, self.adapter.lease), (30, False))
         self.assertIsNone(self.store.load())
@@ -3810,8 +3865,11 @@ class ShareJobTests(unittest.TestCase):
     def test_service_reports_reason_and_saved_share_status(self):
         worker = service.Service(self.store)
         failing = mock.Mock()
-        failing.run.side_effect = cal.Inconclusive('slow', reason='too_slow')
+        failing.run.side_effect = cal.Inconclusive('slow', reason='too_slow',
+                                                  speed=('probe', 700_000_000, 800_000_000))
         worker.run_job(failing)
+        self.assertEqual((worker.result['speed_check'], worker.result['measured_bps'],
+                          worker.result['required_bps']), ('probe', 700_000_000, 800_000_000))
         self.assertEqual((worker.result['phase'], worker.result['reason']), ('inconclusive', 'too_slow'))
         self.job().run()
         with mock.patch.object(service, 'adapters', return_value=[self.adapter]), \

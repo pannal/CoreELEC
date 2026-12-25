@@ -92,15 +92,18 @@ class Cancelled(CalibrationError):
 
 
 class Inconclusive(CalibrationError):
-    pass
+    def __init__(self, message='', reason=None, *, speed=None):
+        super().__init__(message, reason)
+        self.speed = speed
 
 
 class CandidateError(CalibrationError):
     """One timing failed; reason is 'timeout', 'slow', 'link' or None, bps is set when slow."""
     bps = None
 
-    def __init__(self, message='', reason=None, bps=None):
+    def __init__(self, message='', reason=None, bps=None, direction=None):
         super().__init__(message, reason)
+        self.direction = direction
         if bps is not None:
             self.bps = bps
 
@@ -250,8 +253,10 @@ def verify_measurement(result, before, after, reverse, seconds):
         raise CandidateError('Traffic stopped after %.1f of %d seconds' % (duration, seconds),
                              reason='timeout')
     if bps < MIN_BPS:
-        raise CandidateError('Only %d Mbit/s without packet errors; calibration needs %d'
-                             % (bps // 1_000_000, MIN_BPS // 1_000_000), reason='slow', bps=bps)
+        raise CandidateError('%s reached %d Mbit/s without packet errors. Calibration needs %d Mbit/s'
+                             % ('Download' if reverse else 'Upload', bps // 1_000_000,
+                                MIN_BPS // 1_000_000), reason='slow', bps=bps,
+                             direction='receive' if reverse else 'send')
     if payload < MIN_BPS * seconds * 0.9 / 8:
         raise CalibrationError('Insufficient traffic payload; measurement is inconclusive')
     if delta['rx_bytes' if reverse else 'tx_bytes'] < payload * 0.9:
@@ -994,6 +999,15 @@ class Job:
                                  'ended': time.monotonic(), 'evidence': evidence}
         return evidence
 
+    def initial_download(self, source):
+        """Allow one longer measurement for a slow start on a CRC-clean link."""
+        try:
+            return self.steady(lambda: self.test(True, 2, source))
+        except CandidateError as error:
+            if error.reason != 'slow' or self.recent_crc:
+                raise
+        return self.steady(lambda: self.test(True, 5, source))
+
     def reachable(self, source):
         """Measure the current timing before any change; fail in seconds if no server answers.
 
@@ -1004,7 +1018,7 @@ class Job:
         """
         self.update({'phase': 'checking_server'})
         try:
-            self.reference = self.steady(lambda: self.test(True, 2, source))
+            self.reference = self.initial_download(source)
         except CRCError as error:
             self.reference = error
             self.current_crc_seen()
@@ -1016,11 +1030,9 @@ class Job:
             if self.recent_crc:
                 return
             if error.reason == 'slow':
-                raise Inconclusive('The iPerf3 test reached only %d Mbit/s at the current timing '
-                                   'without packet errors; calibration needs %d Mbit/s. Nothing '
-                                   'was changed. %s'
-                                   % (error.bps // 1_000_000, MIN_BPS // 1_000_000, SLOW_PATH),
-                                   reason='too_slow') from error
+                raise Inconclusive('Initial iPerf3 check failed after a retry. %s. Nothing was '
+                                   'changed. %s' % (error, SLOW_PATH), reason='too_slow',
+                                   speed=('probe', int(error.bps), MIN_BPS)) from error
             if error.reason == 'timeout':
                 raise Inconclusive('The iPerf3 server did not answer a test at the current '
                                    'timing, which showed no packet errors; nothing was changed',
@@ -1052,8 +1064,10 @@ class Job:
             if not isinstance(error, CRCError):
                 # Only packet errors show a timing problem; a slow or interrupted test at a
                 # clean timing points at the server or network, so nothing is moved.
+                speed = (direction, int(error.bps), MIN_BPS) if error.reason == 'slow' else None
                 raise Inconclusive('The current timing showed no packet errors but did not pass '
                                    'the 30-second check (%s); it was kept' % error,
+                                   speed=speed,
                                    reason={'slow': 'too_slow',
                                            'timeout': 'unreachable'}.get(error.reason,
                                                                          'unverified'))
@@ -1090,8 +1104,9 @@ class Job:
     def unverified(error):
         detail = ''
         if error.reason == 'slow':
-            detail = (' (only %d Mbit/s; calibration needs %d)'
-                      % (error.bps // 1_000_000, MIN_BPS // 1_000_000))
+            direction = {'send': 'Upload', 'receive': 'Download'}.get(error.direction, 'Test')
+            detail = ' (%s reached %d Mbit/s, minimum %d Mbit/s)' % (
+                direction, error.bps // 1_000_000, MIN_BPS // 1_000_000)
         return Inconclusive('No timing passed the 30-second checks%s; the previous setting '
                             'was kept' % detail, reason='unverified')
 
@@ -1113,14 +1128,14 @@ class Job:
             # Both facts matter: the current timing is faulty, but no other timing
             # was fast enough to prove it better, so nothing can be chosen.
             return Inconclusive('Packet errors were seen at the current timing, but the other '
-                                'timings reached at most %d Mbit/s; calibration needs %d '
+                                'timings reached at most %d Mbit/s download. Calibration needs %d '
                                 'Mbit/s to choose one. Nothing was changed.%s'
                                 % (max(slow) // 1_000_000, MIN_BPS // 1_000_000, path),
                                 reason='too_slow')
         if slow:
             subject = 'The other timings' if fast_reference else 'The iPerf3 test'
-            return Inconclusive('%s reached at most %d Mbit/s without packet errors; '
-                                'calibration needs %d Mbit/s. Nothing was changed.%s'
+            return Inconclusive('%s reached at most %d Mbit/s download without packet errors. '
+                                'Calibration needs %d Mbit/s. Nothing was changed.%s'
                                 % (subject, max(slow) // 1_000_000, MIN_BPS // 1_000_000, path),
                                 reason='too_slow')
         not_ready = [error for error in others if error.reason == 'link']
@@ -1561,12 +1576,15 @@ class ShareJob(Job):
         received = self.client_bytes - client
         bps = delta['rx_bytes'] * 8 / seconds
         if received < MIN_SHARE_BPS * seconds / 8 * .9 or bps < MIN_SHARE_BPS:
+            # Background traffic can inflate RX, while cached reads can inflate Kodi's count.
+            rate = min(round(bps), round(received * 8 / seconds), MIN_SHARE_BPS - 1)
             if self.fastest >= MIN_SHARE_BPS:
                 # The share was fast at another timing, so this timing is the limit.
-                raise CandidateError('Only %d Mbit/s at this setting' % (bps // 1_000_000),
-                                     reason='slow', bps=bps)
-            raise Inconclusive('The share is too slow to test Ethernet; nothing was changed',
-                               reason='too_slow')
+                raise CandidateError('Share download reached %d Mbit/s at this setting'
+                                     % (rate // 1_000_000), reason='slow', bps=rate)
+            raise Inconclusive('Share download reached %d Mbit/s. Calibration needs %d Mbit/s. '
+                               'Nothing was changed' % (rate // 1_000_000, MIN_SHARE_BPS // 1_000_000),
+                               reason='too_slow', speed=('share', rate, MIN_SHARE_BPS))
         if delta['rx_bytes'] < received * .9:
             raise CalibrationError('Share traffic did not use the onboard adapter',
                                    reason='not_onboard')
@@ -1717,8 +1735,11 @@ class ShareJob(Job):
                 if failures and all(error.reason == 'slow' for error in failures):
                     # The screens were clean and only the share's speed failed the 30-second
                     # checks, so the cable is not the explanation.
-                    raise Inconclusive('The share was too slow at the timings that passed the '
-                                       'quick checks; nothing was changed', reason='slow_timings')
+                    best = max(error.bps for error in failures)
+                    raise Inconclusive('Share downloads reached at most %d Mbit/s during verification. '
+                                       'Calibration needs %d Mbit/s. Nothing was changed'
+                                       % (best // 1_000_000, MIN_SHARE_BPS // 1_000_000),
+                                       reason='slow_timings', speed=('share', best, MIN_SHARE_BPS))
                 if (self.crc_seen and not self.quiet and not self.not_ready and not self.lossy and
                         not self.screened_clean and
                         all(isinstance(error, CRCError) for error in failures) and

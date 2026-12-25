@@ -47,9 +47,14 @@ overhead and retransmissions. The result does not certify gigabit speed.
 
 ## Test with a movie on your network
 
-The settings add-on reads a large video from the user's own SMB/NFS share
-through Kodi's VFS
-(read-only, with Kodi's saved credentials) and reports the running byte count
+Choose a movie manually or let the settings add-on check recently played
+network files and configured video sources. It accepts Kodi SMB/NFS URLs
+and filesystem paths on kernel-mounted NFS, NFSv4 and CIFS shares.
+The add-on matches the selected file's mount ID to the server IPv4 address
+in `/proc/self/mountinfo`. It rejects local files and mounts without a usable
+IPv4 address. Prefer a movie of at least 1 GB to limit the effect of cached reads.
+The add-on reads through Kodi's VFS using the existing mount or Kodi's saved
+credentials for a URL. It reports the running byte count
 to the service with the `traffic` action. The service never sees the path or
 credentials; it owns timing changes, the rollback lease and the onboard stmmac
 counters, and starts with `{"action": "start", "backend": "share", "address":
@@ -103,8 +108,14 @@ around the saved timing is found in a few minutes; the worst case, a full
 sweep, takes about 15 minutes and up to about 17 with a verification retry. Share jobs have a
 25-minute limit, inside the add-on's 30-minute share-reader limit.
 
-LAN iPerf3 calibration first runs a 2-second iPerf3 receive test at the current
-timing before `begin`, so a stopped server fails immediately with
+LAN iPerf3 calibration first runs a 2-second download at the current timing.
+If the rate is below 800 Mbit/s and there are no new or recent CRC errors,
+it retries once with a 5-second download to allow for a slow start. Both
+measurements count toward the traffic budget. A second slow result without
+CRC errors stops the job without changing the timing. A successful retry
+still requires the full 30-second upload and download checks. The retry
+does not apply to the scan or to full verification.
+These initial checks run before `begin`, so a stopped server fails immediately with
 `reason: unreachable` and no timing change. If that test times out, a 1 KB
 iPerf3 test checks that the server still answers. A bare TCP connect is never
 used, because it makes the server log "unable to receive cookie". A refused connection is `unreachable`; "server is busy"
@@ -156,8 +167,9 @@ recovers (up to 20 seconds after the timing change) and driver application is
 confirmed. Failure is explicit, not a successful restore notification.
 This manual restore wait does not require DHCP or run traffic tests.
 
-LAN calibration first checks the current timing: a 2-second probe, then, if that
-was clean, full 30-second send and receive tests. When those pass (at least
+LAN calibration checks the current timing with the initial download and any
+slow-start retry described above. A clean pass leads to full 30-second
+send and receive tests. When those pass (at least
 800 Mbps, zero new CRC errors) the current timing is kept unchanged and nothing
 is saved, so a working NIC is never moved to a slower setting. Only CRC errors
 start the scan: in the probe, in the full tests, or in the service's health
@@ -278,7 +290,8 @@ profile state. Passing an unchanged current setting does not authorize saving.
 Public evidence cannot turn live health green by itself. Too little traffic, a server that
 ignores the rate, unsupported protocol/authentication, and changed link/source
 or generation are reported honestly.
-LAN jobs allow 320 seconds / 48 GiB: the probe, a full scan and two narrow
+LAN jobs allow 320 seconds / 48 GiB including the initial probe and any retry.
+This covers the probe, a full scan and two narrow
 attempts, or the probe, the full current-timing tests, a full scan and
 verification attempts while the budget allows. Full verification rounds must fit the remaining budget before starting
 a candidate; otherwise the result is explicitly inconclusive (use a LAN peer).

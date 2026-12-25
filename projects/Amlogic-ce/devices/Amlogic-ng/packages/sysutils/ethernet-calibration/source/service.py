@@ -120,6 +120,8 @@ class Service:
             result = {'phase': phase, 'error': str(error)}
             if getattr(error, 'reason', None):
                 result['reason'] = error.reason
+            if getattr(error, 'speed', None):
+                result['speed_check'], result['measured_bps'], result['required_bps'] = error.speed
             self.update(result)
 
         try:
