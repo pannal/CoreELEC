@@ -85,6 +85,8 @@ def profiles(source, config):
     override = function(config, 'dhd_conf_set_p3i_tput_profile')
     sleep = function(config, 'dhd_conf_disable_slpauto')
     wiring = function(config, 'dhd_conf_set_path_params')
+    preinit = function(config, 'dhd_conf_preinit')
+    country = preinit[preinit.index('\tif (regdomain &&'):preinit.index('\tmemset(&conf->ccode_all')]
     start = config.rindex('\tif (conf->chip == BCM43752_CHIP_ID || conf->chip == BCM4375_CHIP_ID ||')
     profile = function(config[start:], 'if')
     initial = re.search(r'\tconf->tput_patch = FALSE;\n\tconf->mtu = 0;\n\tconf->pktsetsum = FALSE;', config).group()
@@ -92,16 +94,19 @@ def profiles(source, config):
     parser = config[start:config.index('\n\t}', start) + len('\n\t}')]
     header = '\n'.join(path.read_text() for path in (source / 'include').glob('bcmdevs*.h'))
     constants = []
-    for name in sorted(set(re.findall(r'BCM\w+_CHIP_ID', profile))):
+    for name in sorted(set(re.findall(r'BCM\w+_CHIP_ID', profile + country))):
         value = re.search(r'^#define\s+' + name + r'\s+(0x[0-9a-fA-F]+|[0-9]+)', header, re.M)[1]
         constants.append('#define ' + name + ' ' + value)
     cpus = re.search(r'#if defined\(DHD_TPUT_PATCH\)\n#define RPS_CPUS_MASK "([^"]+)"', (source / 'dhd.h').read_text())[1]
     assert re.search(r'^#define CONFIG_PATH_AUTO_SELECT\s*$', (source / 'dhd_config.h').read_text(), re.M)
+    assert wiring.index('dhd_conf_preinit') < wiring.index('dhd_conf_read_config')
     assert wiring.index('dhd_conf_read_config') < wiring.index('dhd_conf_set_p3i_tput_profile')
-    run_c('fresh defaults, board configuration, safe checksums and profile ownership', r'''
+    run_c('country defaults, board configuration, safe checksums and profile ownership', r'''
 #include <assert.h>
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+#define bcm_isupper isupper
 #define TRUE 1
 #define FALSE 0
 #define BCMSDIO 1
@@ -117,6 +122,7 @@ def profiles(source, config):
 #define CONFIG_ERROR(...) ((void)0)
 ''' + '\n'.join(constants) + '\n#define RPS_CPUS_MASK "' + cpus + '"\n' + r'''
 struct dhd_conf {
+    struct { char country_abbrev[4], ccode[4]; int rev; } cspec;
     int chip, chiprev, tput_patch, mtu, pktsetsum, dhd_dpc_prio, disable_proptx;
     int frameburst, max_hdr_read, tcpack_sup_ratio, tcpack_sup_delay;
     char *xps_cpus, *rps_cpus;
@@ -124,6 +130,7 @@ struct dhd_conf {
 struct dhd_info { char fw_path[128], nv_path[128], clm_path[128], conf_path[128]; };
 typedef struct { struct dhd_conf *conf; struct dhd_info *info; } dhd_pub_t;
 static int firstread, dhd_rxbound, dhd_slpauto, live_allocations, fail_alloc;
+static const char *regdomain;
 static int p3i_tput_profile = -1, p3i_tput_active = -1, manual_profile = -1;
 static void *kmalloc(size_t bytes, int flags) {
     (void)flags;
@@ -138,7 +145,7 @@ void
 ''' + helper + '\nstatic void\n' + override + '\nstatic void\n' + sleep + r'''
 static void dhd_conf_preinit(dhd_pub_t *dhd) {
     struct dhd_conf *conf = dhd->conf;
-''' + initial + '\n' + profile + r'''
+''' + country + initial + '\n' + profile + r'''
     dhd_conf_disable_slpauto(dhd);
 }
 static void configure(dhd_pub_t *dhd, const char *full_param, const char *data) {
@@ -161,6 +168,22 @@ int main(void) {
     dhd_pub_t d = {.conf = &conf, .info = &info};
     dhd_slpauto = 1;
     dhd_conf_preinit(&d);
+    assert(!strcmp(conf.cspec.ccode, "CN") && conf.cspec.rev == 0);
+    regdomain = "DE";
+    dhd_conf_preinit(&d);
+    assert(!strcmp(conf.cspec.country_abbrev, "DE"));
+    assert(!strcmp(conf.cspec.ccode, "DE") && conf.cspec.rev == 0);
+    conf.chiprev = 4;
+    regdomain = "00";
+    dhd_conf_preinit(&d);
+    assert(!strcmp(conf.cspec.ccode, "US"));
+    regdomain = "AU";
+    dhd_conf_preinit(&d);
+    assert(!strcmp(conf.cspec.ccode, "AU") && conf.cspec.rev == 0);
+    conf.chiprev = 2;
+    regdomain = "DEU";
+    dhd_conf_preinit(&d);
+    assert(!strcmp(conf.cspec.ccode, "CN"));
     assert(!conf.tput_patch && !conf.pktsetsum && dhd_slpauto == 0);
     assert(conf.dhd_dpc_prio == -1 && conf.disable_proptx == -1);
     assert(firstread == 32 && dhd_rxbound == 128 && conf.max_hdr_read == 0);

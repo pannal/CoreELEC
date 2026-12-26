@@ -1,0 +1,43 @@
+avcodec/mlp_parser: use the first complete TrueHD major unit's timestamp
+
+After a Matroska seek the parser may discard minor units while holding
+their initial PTS. The first valid major unit then starts the passthrough
+clock up to a sync interval early. Refresh the packet metadata once at
+initial acquisition, after validating the major header. Leave later sync
+recovery and packets without a unique timestamped boundary alone.
+
+--- a/libavcodec/mlp_parser.c
++++ b/libavcodec/mlp_parser.c
+@@ -40,6 +40,7 @@
+     int bytes_left;
+ 
+     int in_sync;
++    int got_major_sync;
+ 
+     int num_substreams;
+ } MLPParseContext;
+@@ -192,6 +193,24 @@
+         if (!mh.is_vbr) /* Stream is CBR */
+             avctx->bit_rate = mh.peak_bitrate;
+ 
++        /* A fresh parser may have skipped several minor units with their
++         * own timestamps before finding the first major sync after a seek.
++         * Only re-anchor an entire, timestamped TrueHD packet. An offset
++         * inside a packet or a split unit has no unambiguous replacement. */
++        if (!mp->got_major_sync && mh.stream_type == 0xba &&
++            avctx->codec_id == AV_CODEC_ID_TRUEHD &&
++            !(s->flags & PARSER_FLAG_COMPLETE_FRAMES) &&
++            s->cur_offset > s->next_frame_offset) {
++            const int idx = s->cur_frame_start_index;
++
++            if (s->cur_frame_offset[idx] == s->cur_offset &&
++                s->cur_frame_end[idx] - s->cur_offset == buf_size &&
++                s->cur_frame_pts[idx] != AV_NOPTS_VALUE) {
++                s->next_frame_offset = s->cur_offset;
++                ff_fetch_timestamp(s, 0, 0, 0);
++            }
++        }
++        mp->got_major_sync = 1;
+         mp->num_substreams = mh.num_substreams;
+     }
+ 

@@ -40,3 +40,6 @@ tools/mkpkg/*.git
 
 # ignore old linux configs
 projects/**/*.old
+
+# JetBrains project files
+/.idea/

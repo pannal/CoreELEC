@@ -1,0 +1,26 @@
+# Use a different DNS server for selected domains on CoreELEC.
+# Copy this file to /storage/.config/dns-exceptions.conf and edit the copy.
+# CoreELEC refreshes the .sample file on updates. All examples are disabled.
+#
+# Put one domain and one DNS server IP on each line, separated by whitespace.
+# Remove the leading # to enable a rule. Use a bare domain without * or a URL.
+# The server must be reachable and willing to return the addresses you need.
+#
+# Domain                    DNS server
+# example.com               1.1.1.1
+# internal.example.com      192.168.1.10
+# example.org               2606:4700:4700::1111
+#
+# Each rule covers the domain and all its subdomains. With the first two rules,
+# media.example.com uses 1.1.1.1 and nas.internal.example.com uses 192.168.1.10.
+# The longest matching domain wins. For duplicates the first valid rule wins.
+# Matching ignores case and a final dot. Malformed lines are skipped.
+#
+# Only use DNS servers you trust. Queries go directly to the chosen server
+# over ordinary unencrypted DNS (port 53), including on networks with a VPN.
+# If that server fails or has no answer, CoreELEC won't retry with normal DNS.
+# Unmatched names use normal resolution. Local hosts entries still take priority.
+# plex.direct keeps its built-in handling and doesn't need a rule.
+#
+# Changes apply on the next system lookup. Apps may cache previous answers.
+# To disable these rules, comment them out or remove dns-exceptions.conf.

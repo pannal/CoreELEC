@@ -8,6 +8,7 @@ PKG_LICENSE="BSD"
 PKG_SITE="https://github.com/tmate-io/tmate"
 PKG_URL="https://github.com/tmate-io/tmate/archive/${PKG_VERSION}.tar.gz"
 PKG_DEPENDS_TARGET="toolchain libevent libssh msgpack-c"
+PKG_NEED_UNPACK="$(get_pkg_directory libssh)"
 PKG_LONGDESC="Instant terminal sharing."
 PKG_TOOLCHAIN="autotools"
 

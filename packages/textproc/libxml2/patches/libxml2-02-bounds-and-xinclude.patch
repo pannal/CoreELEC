@@ -1,0 +1,207 @@
+Backport bounds checks and propagate parser flags to XInclude.
+
+CVE-2026-86137   76fe08d97de8
+CVE-2026-86138   a4cba4b5b5a8
+CVE-2026-86139   8edbbdb09f24
+CVE-2026-86140   d1686f91dbda
+CVE-2026-86141   e89a8aae4c9b
+CVE-2026-86142   6b3a736c0edc
+CVE-2026-86143   90f293ba74d2
+CVE-2026-86144   b63cd517afec
+
+Based on Alpine 3.21 libxml2 2.13.9-r2, runtime changes only.
+https://github.com/alpinelinux/aports/tree/c635cdced846f4adf5c414ff5a991d19153783eb/main/libxml2
+
+--- a/xmlregexp.c
++++ b/xmlregexp.c
+@@ -47,7 +47,9 @@
+     xmlRegexpErrCompile(ctxt, str);
+ #define NEXT ctxt->cur++
+ #define CUR (*(ctxt->cur))
+-#define NXT(index) (ctxt->cur[index])
++#define NXT(index)									\
++    (((size_t)(ctxt->cur + index - ctxt->string) < ctxt->len)				\
++      ? ctxt->cur[index] : 0)
+ 
+ #define NEXTL(l) ctxt->cur += l;
+ #define XML_REG_STRING_SEPARATOR '|'
+@@ -226,6 +228,7 @@ typedef xmlRegParserCtxt *xmlRegParserCt
+ struct _xmlAutomata {
+     xmlChar *string;
+     xmlChar *cur;
++    size_t len;
+ 
+     int error;
+     int neg;
+@@ -682,11 +685,12 @@ xmlRegNewParserCtxt(const xmlChar *strin
+ 	return(NULL);
+     memset(ret, 0, sizeof(xmlRegParserCtxt));
+     if (string != NULL) {
+-	ret->string = xmlStrdup(string);
++        ret->string = xmlStrdup(string);
+         if (ret->string == NULL) {
+             xmlFree(ret);
+             return(NULL);
+         }
++        ret->len = strlen((const char *) ret->string);
+     }
+     ret->cur = ret->string;
+     ret->neg = 0;
+--- a/dict.c
++++ b/dict.c
+@@ -227,10 +227,21 @@ xmlDictAddQString(xmlDictPtr dict, const
+             return(NULL);
+         }
+ 
+-        if (size == 0) size = 1000;
+-	else size *= 4; /* exponential growth */
+-        if (size < 4 * (namelen + plen + 1))
+-	    size = 4 * (namelen + plen + 1); /* just in case ! */
++        if (size == 0) {
++            size = 1000;
++        } else {
++            if (size < (SIZE_MAX - sizeof(xmlDictStrings)) / 4)
++                size *= 4; /* exponential growth */
++            else
++                size = SIZE_MAX - sizeof(xmlDictStrings);
++        }
++        if (size / 4 < namelen + plen + 1) {
++            if ((size_t) namelen + plen + 1 <
++                    (SIZE_MAX - sizeof(xmlDictStrings)) / 4)
++                size = 4 * ((size_t) namelen + plen + 1); /* just in case ! */
++            else
++                return(NULL);
++        }
+ 	pool = (xmlDictStringsPtr) xmlMalloc(sizeof(xmlDictStrings) + size);
+ 	if (pool == NULL)
+ 	    return(NULL);
+--- a/uri.c
++++ b/uri.c
+@@ -1704,6 +1704,8 @@ xmlURIEscapeStr(const xmlChar *str, cons
+     if (str[0] == 0)
+ 	return(xmlStrdup(str));
+     len = xmlStrlen(str);
++    if (len == 0)
++        return(NULL);
+ 
+     len += 20;
+     ret = (xmlChar *) xmlMallocAtomic(len);
+--- a/valid.c
++++ b/valid.c
+@@ -4996,7 +4996,15 @@ xmlSnprintfElements(char *buf, int size,
+     int len;
+ 
+     if (node == NULL) return;
+-    if (glob) strcat(buf, "(");
++    len = strlen(buf);
++    if (glob) {
++        if (size - len < 50) {
++            if ((size - len > 4) && (buf[len - 1] != '.'))
++                strcat(buf, " ...");
++            return;
++        }
++        strcat(buf, "(");
++    }
+     cur = node;
+     while (cur != NULL) {
+ 	len = strlen(buf);
+@@ -5060,7 +5068,11 @@ xmlSnprintfElements(char *buf, int size,
+ 	}
+ 	cur = cur->next;
+     }
+-    if (glob) strcat(buf, ")");
++    if (glob) {
++        len = strlen(buf);
++        if (size - len > 1)
++            strcat(buf, ")");
++    }
+ }
+ 
+ /**
+--- a/xpointer.c
++++ b/xpointer.c
+@@ -955,6 +955,13 @@ xmlXPtrEvalXPtrPart(xmlXPathParserContex
+     level = 1;
+ 
+     len = xmlStrlen(ctxt->cur);
++    /* Overflow in xmlStrlen */
++    if (len == 0 && ctxt->cur != NULL && *ctxt->cur != 0) {
++        xmlXPathPErrMemory(ctxt);
++        xmlFree(name);
++        return;
++    }
++
+     len++;
+     buffer = (xmlChar *) xmlMallocAtomic(len);
+     if (buffer == NULL) {
+--- a/xmlIO.c
++++ b/xmlIO.c
+@@ -2560,6 +2560,11 @@ xmlOutputBufferWrite(xmlOutputBufferPtr
+             if ((nbchars < MINLEN) && (len <= 0))
+                 goto done;
+ 
++            if (nbchars >= INT_MAX) {
++                out->error = XML_ERR_INTERNAL_ERROR;
++                return(-1);
++            }
++
+ 	    /*
+ 	     * second write the stuff to the I/O channel
+ 	     */
+@@ -2909,15 +2914,25 @@ xmlOutputBufferFlush(xmlOutputBufferPtr
+      */
+     if ((out->conv != NULL) && (out->encoder != NULL) &&
+ 	(out->writecallback != NULL)) {
++        size_t bufsize = xmlBufUse(out->conv);
++        if (bufsize >= INT_MAX) {
++            out->error = XML_ERR_INTERNAL_ERROR;
++            return(-1);
++        }
+ 	ret = out->writecallback(out->context,
+                                  (const char *)xmlBufContent(out->conv),
+-                                 xmlBufUse(out->conv));
++                                 bufsize);
+ 	if (ret >= 0)
+ 	    xmlBufShrink(out->conv, ret);
+     } else if (out->writecallback != NULL) {
++        size_t bufsize = xmlBufUse(out->buffer);
++        if (bufsize >= INT_MAX) {
++            out->error = XML_ERR_INTERNAL_ERROR;
++            return(-1);
++        }
+ 	ret = out->writecallback(out->context,
+                                  (const char *)xmlBufContent(out->buffer),
+-                                 xmlBufUse(out->buffer));
++                                 bufsize);
+ 	if (ret >= 0)
+ 	    xmlBufShrink(out->buffer, ret);
+     }
+--- a/xinclude.c
++++ b/xinclude.c
+@@ -1655,6 +1655,7 @@ xmlXIncludeLoadTxt(xmlXIncludeCtxtPtr ct
+     }
+     if (ctxt->errorHandler != NULL)
+         xmlCtxtSetErrorHandler(pctxt, ctxt->errorHandler, ctxt->errorCtxt);
++    xmlCtxtUseOptions(pctxt, ctxt->parseFlags);
+     inputStream = xmlLoadExternalEntity((const char*)url, NULL, pctxt);
+     if (inputStream == NULL) {
+         /*
+@@ -2376,7 +2377,7 @@ xmlXIncludeProcessFlags(xmlDocPtr doc, i
+  */
+ int
+ xmlXIncludeProcess(xmlDocPtr doc) {
+-    return(xmlXIncludeProcessFlags(doc, 0));
++    return(xmlXIncludeProcessFlags(doc, doc ? doc->parseFlags : 0));
+ }
+ 
+ /**
+@@ -2420,7 +2421,8 @@ xmlXIncludeProcessTreeFlags(xmlNodePtr t
+  */
+ int
+ xmlXIncludeProcessTree(xmlNodePtr tree) {
+-    return(xmlXIncludeProcessTreeFlags(tree, 0));
++    return(xmlXIncludeProcessTreeFlags(tree,
++                                      (tree && tree->doc) ? tree->doc->parseFlags : 0));
+ }
+ 
+ /**

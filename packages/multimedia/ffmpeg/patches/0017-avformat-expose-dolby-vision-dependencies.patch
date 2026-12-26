@@ -1,0 +1,55 @@
+Subject: [PATCH] avformat: preserve DV base track references for Kodi
+
+Expose the MOV tref/vdep track ID and MPEG-TS descriptor 0xb0
+dependency PID without changing the public DV configuration ABI.
+An invalid reference must be distinguishable from an absent one.
+
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -2558,6 +2558,21 @@
+         return ret;
+
+     return 0;
++}
++
++// Preserve the referenced track ID, not its position in the stream array.
++// Multiple or malformed references do not identify a unique base track.
++static int mov_read_vdep(MOVContext *c, AVIOContext *pb, MOVAtom atom)
++{
++    AVStream *st;
++    int64_t id = -1;
++
++    if (!c->fc->nb_streams)
++        return 0;
++    st = c->fc->streams[c->fc->nb_streams - 1];
++    if (atom.size == 4 && !av_dict_get(st->metadata, "dovi_dependency_id", NULL, 0))
++        id = avio_rb32(pb);
++    return av_dict_set_int(&st->metadata, "dovi_dependency_id", id, 0);
+ }
+
+ static int mov_read_sbas(MOVContext* c, AVIOContext* pb, MOVAtom atom)
+@@ -9813,6 +9828,9 @@
+                 break;
+             }
+
++        if (atom.type == MKTAG('t','r','e','f') && a.type == MKTAG('v','d','e','p'))
++            parse = mov_read_vdep;
++
+         // container is user data
+         if (!parse && (atom.type == MKTAG('u','d','t','a') ||
+                        atom.type == MKTAG('i','l','s','t')))
+--- a/libavformat/mpegts.c
++++ b/libavformat/mpegts.c
+@@ -2449,6 +2449,12 @@
+                 return AVERROR(ENOMEM);
+             }
+
++            // The public DV configuration record has no dependency PID.
++            if (!dovi->bl_present_flag)
++                av_dict_set_int(&st->metadata, "dovi_dependency_id", dependency_pid, 0);
++            else
++                av_dict_set(&st->metadata, "dovi_dependency_id", NULL, 0);
++
+             av_log(fc, AV_LOG_TRACE, "DOVI, version: %d.%d, profile: %d, level: %d, "
+                    "rpu flag: %d, el flag: %d, bl flag: %d, dependency_pid: %d, "
+                    "compatibility id: %d, compression: %d\n",

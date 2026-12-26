@@ -1,0 +1,27 @@
+Subject: [PATCH] wifi: Use the CoreELEC regulatory domain as the DHD default
+
+The self-managed SDIO driver selects a chip-specific config which may
+be absent. Apply the saved country before reading that config so explicit
+board settings can still override it.
+
+--- a/bcmdhd.101.10.591.x/dhd_config.c
++++ b/bcmdhd.101.10.591.x/dhd_config.c
+@@ -45,2 +45,6 @@
++static char *regdomain;
++module_param(regdomain, charp, 0444);
++MODULE_PARM_DESC(regdomain, "Default two-letter country before chip configuration");
++
+ uint config_msg_level = CONFIG_ERROR_LEVEL | CONFIG_MSG_LEVEL;
+ uint dump_msg_level = 0;
+@@ -6028,5 +6032,10 @@
+ 	conf->go_mchan_mode = MCHAN_AUTO;
+ 	conf->csa = -1;
+-	if (conf->chip == BCM4345_CHIP_ID || conf->chip == BCM4359_CHIP_ID ||
++	if (regdomain && strlen(regdomain) == 2 &&
++			bcm_isupper(regdomain[0]) && bcm_isupper(regdomain[1])) {
++		strcpy(conf->cspec.country_abbrev, regdomain);
++		strcpy(conf->cspec.ccode, regdomain);
++		conf->cspec.rev = 0;
++	} else if (conf->chip == BCM4345_CHIP_ID || conf->chip == BCM4359_CHIP_ID ||
+ 			conf->chip == BCM4356_CHIP_ID || conf->chip == BCM43569_CHIP_ID ||
+ 			conf->chip == BCM4375_CHIP_ID) {

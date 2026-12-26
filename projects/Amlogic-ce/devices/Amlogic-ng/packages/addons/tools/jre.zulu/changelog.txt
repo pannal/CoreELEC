@@ -1,0 +1,5 @@
+666.21.3.2-p3i.1
+- Update Zulu Java to 8u514 for p3i Amlogic-ng (ARM).
+- Keep the Java launcher and libbluray paths available.
+- Leave cache cleanup to libbluray and retain support for older images.
+- Run the add-on to check installation. Restart Kodi after updating.

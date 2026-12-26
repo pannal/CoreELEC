@@ -37,6 +37,7 @@ struct Clip { unsigned end_pkt=1,title_pkt=0,still_mode=0,still_time=0,connectio
 struct BD_STREAM {
   Clip* clip=nullptr;
   uint64_t clip_pos=0;
+  uint32_t el_prefix=0;
   unsigned int int_buf_off=0;
   int ig_pid=0,pg_pid=0,seek_flag=0;
 };
@@ -52,6 +53,8 @@ struct BLURAY {
   std::deque<int> events;
 };
 Clip first,second;
+using NAV_CLIP = Clip;
+[[maybe_unused]] static void _gc_clip_end(BLURAY*, const NAV_CLIP*, const NAV_CLIP*) {}
 static Clip* nav_next_clip(void*,Clip* c) {return c==&first?&second:nullptr;}
 static void _queue_event(BLURAY* bd,int event,unsigned) {bd->events.push_back(event);}
 static int _open_m2ts(BLURAY* bd,BD_STREAM* st) {
@@ -118,11 +121,29 @@ int main() {
   std::puts("PASS: normal/angle event-before-byte boundaries, old-prefix splitting and direct reads");
 }
 '''
+if "st->el_prefix" in method:
+    tests = tests.replace("  uint8_t buf[384];", r"""
+  uint8_t buf[384];
+  {
+    auto bd=initial();first.end_pkt=20;
+    bd.st0.clip_pos=10*192;bd.s_pos=500*192;bd.st0.el_prefix=2*192;
+    bd.st0.int_buf_off=6144;bd.st0.seek_flag=1;
+    bd.int_buf[8*192]='E';bd.int_buf[10*192]='V';
+    expect(read_mode(&bd,buf,193,1),193,"partial enhancement prefix");
+    assert(buf[0]=='E' && bd.st0.el_prefix==191);
+    assert(bd.st0.clip_pos==10*192 && bd.s_pos==500*192);
+    expect(read_mode(&bd,buf,192,1),192,"prefix into base IDR");
+    assert(buf[191]=='V' && bd.st0.el_prefix==0);
+    assert(bd.st0.clip_pos==10*192+1 && bd.s_pos==500*192+1);
+  }
+""")
+    print("Checking DV preroll across partial reads and logical title positions")
+
 with tempfile.TemporaryDirectory(prefix='bluray-boundary-') as tmp:
     path = Path(tmp) / 'test.cpp'
     wrapper = f'int read_mode(BLURAY* bd,unsigned char* buf,int len,int nav) {{(void)nav; return {call};}}\n'
     path.write_text(preamble + method + wrapper + tests)
     subprocess.run(['g++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-sign-compare',
-                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                    '-fsanitize=address,undefined', '-fno-pie', '-no-pie', '-fno-omit-frame-pointer',
                     str(path), '-o', str(path.with_suffix(''))], check=True)
     subprocess.run([str(path.with_suffix(''))], check=True)

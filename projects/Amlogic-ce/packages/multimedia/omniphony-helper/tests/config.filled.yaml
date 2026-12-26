@@ -16,6 +16,7 @@ render:
     head_radius_m: 0.0875
     brir_max_length_s: 2.0
     brir_tail_floor_db: 60.0
+    brir_room_level_db: 0.0
     air_absorption: true
     diffuse_field_eq: true
     hrir_update_lattice: exact
@@ -35,6 +36,7 @@ render:
       rt60_low_ratio: 1.0
       rt60_high_ratio: 1.0
   master_gain: -12.0
+  binaural_lfe_gain_db: 10.0
   auto_gain: false
   auto_gain_ceiling_db: -1.0
   use_loudness: false

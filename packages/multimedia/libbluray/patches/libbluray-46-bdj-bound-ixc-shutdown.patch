@@ -1,0 +1,92 @@
+From 25271976289e5ce0763356bc2a3bf8e5270b85d2 Mon Sep 17 00:00:00 2001
+From: Martin Penkava <mpenkava1337@gmail.com>
+Date: Sun, 8 Nov 2026 13:51:14 +0100
+Subject: [PATCH] BD-J: don't let IXC calls block disc shutdown
+
+When the disc is closed, Xlets are stopped and their destroyXlet() may
+call into another Xlet over IXC. If the callee waits for an event that
+never comes during shutdown (e.g. a title change), the caller blocks in
+an unbounded Thread.join(): release() waits for its 5 s STOP timeout and
+stopIxcThreads() another 1 s before the remote thread is interrupted.
+
+While Libbluray.shutdown() is stopping Xlets, give the call 500 ms
+to finish, interrupt it and wait up to 500 ms for cancellation.
+Normal playback has no deadline.
+
+Adapted from CoreELEC/CoreELEC#432. Use timed joins and leave an
+unresponsive worker registered for the existing context cleanup.
+Never read its unfinished result or remove it from the caller's list.
+---
+diff --git a/src/libbluray/bdj/java/org/videolan/IxcRegistryImpl.java b/src/libbluray/bdj/java/org/videolan/IxcRegistryImpl.java
+--- a/src/libbluray/bdj/java/org/videolan/IxcRegistryImpl.java
++++ b/src/libbluray/bdj/java/org/videolan/IxcRegistryImpl.java
+@@ -237,7 +237,7 @@
+             remoteMethod.callerContext.addIxcThread(remoteThread);
+             remoteThread.setDaemon(false);
+             remoteThread.start();
+-            remoteThread.join();
++            joinRemoteThread(remoteThread);
+             remoteMethod.callerContext.removeIxcThread(remoteThread);
+ 
+             if (!remoteMethod.finished) {
+@@ -366,6 +366,28 @@
+ 
+     private final HashMap remoteObjects = new HashMap();
+ 
++    /* Give in-flight calls a chance to finish when the disc closes.
++     * A hung destroyXlet() must not hold up the caller until STOP times out.
++     * Keep a surviving thread registered for BDJXletContext.stopIxcThreads(). */
++    private static void joinRemoteThread(Thread thread) throws InterruptedException, RemoteException {
++        final int timeout = 500;
++        while (thread.isAlive() && !Libbluray.isShuttingDown()) {
++            thread.join(timeout);
++        }
++        if (!thread.isAlive()) {
++            return;
++        }
++        thread.join(timeout);
++        if (!thread.isAlive()) {
++            return;
++        }
++        thread.interrupt();
++        thread.join(timeout);
++        if (thread.isAlive()) {
++            throw new RemoteException("remote call timed out during disc shutdown");
++        }
++    }
++
+     /*
+      * debug
+      */
+diff --git a/src/libbluray/bdj/java/org/videolan/Libbluray.java b/src/libbluray/bdj/java/org/videolan/Libbluray.java
+--- a/src/libbluray/bdj/java/org/videolan/Libbluray.java
++++ b/src/libbluray/bdj/java/org/videolan/Libbluray.java
+@@ -413,6 +413,7 @@
+         if (nativePointer == 0) {
+             return;
+         }
++        shuttingDown = true;
+         try {
+             stopTitle(true);
+             BDJLoader.shutdown();
+@@ -445,6 +446,7 @@
+             System.err.println("cleanup failed: " + e + "\n" + Logger.dumpStack(e));
+         }
+         nativePointer = 0;
++        shuttingDown = false;
+         titleInfos = null;
+         synchronized (bdjoFilesLock) {
+             bdjoFiles = null;
+@@ -895,5 +897,12 @@
+                                               int x0, int y0, int x1, int y1);
+ 
+     private static long nativePointer = 0;
++
++    /* true while shutdown() is stopping Xlets (disc is being closed) */
++    private static volatile boolean shuttingDown = false;
++
++    static boolean isShuttingDown() {
++        return shuttingDown;
++    }
+     private static TitleInfo[] titleInfos = null;
+ }

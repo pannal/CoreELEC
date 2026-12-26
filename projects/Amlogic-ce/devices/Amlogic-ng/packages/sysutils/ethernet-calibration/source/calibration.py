@@ -27,6 +27,9 @@ MIN_BPS = 800_000_000
 MAX_LAN_TRAFFIC_SECONDS = 320
 MAX_LAN_TRAFFIC_BYTES = 48 * 1024 ** 3
 MAX_VERIFICATION_ATTEMPTS = 2
+# iperf3 serves one test at a time; wait briefly for another client to finish.
+SERVER_BUSY_RETRIES = 2
+SERVER_BUSY_WAIT_SECONDS = 2
 MAX_JOB_SECONDS = 1500
 MIN_HEALTH_BYTES = 64 * 1024 ** 2
 PUBLIC_RATE = 10_000_000
@@ -35,9 +38,10 @@ PUBLIC_PAYLOAD = 25_000_000
 PUBLIC_MAX_BYTES = 32 * 1024 ** 2
 PUBLIC_REPAIR_MAX_BYTES = 256 * 1024 ** 2
 PUBLIC_REPAIR_MAX_SECONDS = 1200
-# Removed experimental backend; profiles it saved remain valid and are applied at boot.
+HTTPS_BACKEND = 'cloudflare_https'
+HTTPS_HOST = 'speed.cloudflare.com'
 LEGACY_HTTPS_BACKEND = 'cloudflare_https_experimental'
-LEGACY_HTTPS_ENDPOINT = 'https://speed.cloudflare.com/__down'
+HTTPS_ENDPOINT = f'https://{HTTPS_HOST}/__down'
 SHARE_BACKEND = 'share'
 SHARE_KIND = 'share_receive_checked'
 MIN_SHARE_BPS = 200_000_000
@@ -45,8 +49,19 @@ SHARE_SCREEN_BYTES = 64 * 1024 ** 2
 SHARE_SCREEN_SECONDS = 15
 SHARE_VERIFY_SECONDS = 30
 SHARE_CLIENT_TIMEOUT = 5
+# Slow results without packet errors describe the server or its network path, not this device.
+SLOW_PATH = 'The server, or the network between it and this device, may be slower than gigabit'
 # The PHY reports a few CRC errors while the link trains, even at good timings.
 LINK_SETTLE_SECONDS = 1.5
+# Health ignores CRC in any sample window that began within this time after link-up.
+HEALTH_SETTLE_SECONDS = 5
+# After a reconnect during a check of the current timing, wait as long as health sampling does.
+RECONNECT_SETTLE_SECONDS = HEALTH_SETTLE_SECONDS
+# The last healthy verdict survives restarts in the profile directory as health.json.
+HEALTH_RECORD = 'health'
+HEALTH_PERSIST_SECONDS = 600
+HEALTH_RETRY_SECONDS = 60
+HEALTH_VERDICT_KEYS = ('state', 'window_seconds', 'crc_delta', 'rx_bytes', 'measured_at')
 # Large echoes give every candidate receive traffic even while the share's TCP is backed off.
 SHARE_PING_COUNT = 100
 SHARE_PING_BYTES = 1400
@@ -54,6 +69,7 @@ SHARE_PING_INTERVAL = 0.02
 SHARE_PING_MIN_REPLIES = 90
 SHARE_RESUME_SECONDS = 60
 SHARE_RESUME_BYTES = 4 * 1024 ** 2
+SHARE_BASELINE_WAIT_SECONDS = 60
 # Screen every timing, highest first.
 SHARE_CANDIDATES = tuple(range(31, -1, -1))
 # A full sweep takes ~15 min on hardware (bad timings ~27 s each for failed link/DHCP
@@ -76,11 +92,20 @@ class Cancelled(CalibrationError):
 
 
 class Inconclusive(CalibrationError):
-    pass
+    def __init__(self, message='', reason=None, *, speed=None):
+        super().__init__(message, reason)
+        self.speed = speed
 
 
 class CandidateError(CalibrationError):
-    pass
+    """One timing failed; reason is 'timeout', 'slow', 'link' or None, bps is set when slow."""
+    bps = None
+
+    def __init__(self, message='', reason=None, bps=None, direction=None):
+        super().__init__(message, reason)
+        self.direction = direction
+        if bps is not None:
+            self.bps = bps
 
 
 class CRCError(CandidateError):
@@ -88,6 +113,10 @@ class CRCError(CandidateError):
 
 
 class RecoveryTimeout(CalibrationError):
+    pass
+
+
+class ServerBusy(Exception):
     pass
 
 
@@ -176,7 +205,8 @@ def choose_window(clean, previous=None):
                 windows.append((start, index - 1))
                 start = None
     if not windows:
-        raise CalibrationError('No clean timing candidates; check cable, switch and server')
+        raise Inconclusive('No timing passed the traffic test; nothing was changed',
+                           reason='no_window')
     windows.sort(key=lambda pair: (
         -(pair[1] - pair[0] + 1),
         not (previous is not None and pair[0] <= previous <= pair[1]),
@@ -208,6 +238,7 @@ def verify_measurement(result, before, after, reverse, seconds):
         payload = received['bytes'] if reverse else sent['bytes']
         duration = received['seconds']
         # In reverse mode the sender is the server; Windows iperf3 omits its retransmits.
+        # Retransmits are recorded only: healthy Linux senders retransmit during slow start.
         retransmits = sent.get('retransmits', 0) if reverse else sent['retransmits']
         numbers = (bps, payload, duration, retransmits)
         if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
@@ -217,9 +248,15 @@ def verify_measurement(result, before, after, reverse, seconds):
         raise CalibrationError('Malformed or incomplete iperf3 measurement') from error
     delta = counter_delta(before, after)
     if any(value for key, value in delta.items() if key.startswith('crc:')):
-        raise CandidateError('New Ethernet CRC corruption during traffic')
-    if duration < seconds * 0.9 or bps < MIN_BPS or retransmits != 0:
-        raise CandidateError('Insufficient clean gigabit traffic; endpoint or path may be limiting')
+        raise CRCError('New Ethernet CRC corruption during traffic')
+    if duration < seconds * 0.9:
+        raise CandidateError('Traffic stopped after %.1f of %d seconds' % (duration, seconds),
+                             reason='timeout')
+    if bps < MIN_BPS:
+        raise CandidateError('%s reached %d Mbit/s without packet errors. Calibration needs %d Mbit/s'
+                             % ('Download' if reverse else 'Upload', bps // 1_000_000,
+                                MIN_BPS // 1_000_000), reason='slow', bps=bps,
+                             direction='receive' if reverse else 'send')
     if payload < MIN_BPS * seconds * 0.9 / 8:
         raise CalibrationError('Insufficient traffic payload; measurement is inconclusive')
     if delta['rx_bytes' if reverse else 'tx_bytes'] < payload * 0.9:
@@ -288,11 +325,12 @@ def validate_profile(profile, identity):
                 raise CalibrationError('Saved profile has incomplete verification evidence')
             try:
                 values = [evidence[key] for key in ('bps', 'bytes', 'seconds', 'retransmits', 'crc_delta')]
-                if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
+                if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
+                       for value in values):
                     raise ValueError('Invalid evidence')
+                # Retransmits are recorded evidence, not a criterion (see verify_measurement).
                 if (evidence['bps'] < MIN_BPS or evidence['seconds'] < 27 or
-                        evidence['bytes'] < MIN_BPS * 27 / 8 or
-                        evidence['retransmits'] != 0 or evidence['crc_delta'] != 0):
+                        evidence['bytes'] < MIN_BPS * 27 / 8 or evidence['crc_delta'] != 0):
                     raise ValueError('Unverified profile')
             except (KeyError, TypeError, ValueError) as error:
                 raise CalibrationError('Saved profile failed verification criteria') from error
@@ -348,7 +386,7 @@ def validate_public_profile(profile):
         if not isinstance(rounds, list) or len(rounds) != 2:
             raise ValueError('Two public verification rounds are required')
         https = profile['schema'] == 4
-        if https and profile.get('traffic_backend') != LEGACY_HTTPS_BACKEND:
+        if https and profile.get('traffic_backend') not in (HTTPS_BACKEND, LEGACY_HTTPS_BACKEND):
             raise ValueError('Unsupported HTTPS profile backend')
         if https and (type(profile.get('verified_at')) not in (int, float) or
                       not math.isfinite(profile['verified_at']) or profile['verified_at'] <= 0):
@@ -371,8 +409,8 @@ def validate_public_profile(profile):
                     type(evidence['generation']) is not int or evidence['generation'] < 0):
                 raise ValueError('Public verification criteria were not met')
             if https:
-                if (evidence.get('backend') != LEGACY_HTTPS_BACKEND or
-                        evidence.get('endpoint') != LEGACY_HTTPS_ENDPOINT or
+                if (evidence.get('backend') != profile['traffic_backend'] or
+                        evidence.get('endpoint') != HTTPS_ENDPOINT or
                         evidence.get('tls_verified') is not True or
                         evidence.get('tls_version') not in ('TLSv1.2', 'TLSv1.3') or
                         not isinstance(evidence.get('certificate_sha256'), str) or
@@ -446,7 +484,10 @@ class ProfileStore:
             os.close(fd)
 
     def remove_active(self):
-        path = self.directory / 'active.json'
+        self.remove('active')
+
+    def remove(self, name):
+        path = self.directory / (name + '.json')
         if path.exists():
             path.unlink()
             self.sync()
@@ -539,7 +580,8 @@ def run_command(arguments, timeout=5, cancel=None, allow_failure=False, poll=Non
                 raise Cancelled('Calibration cancelled')
             if time.monotonic() >= deadline:
                 if arguments[0] == 'iperf3':
-                    raise CandidateError('Traffic timed out at this timing candidate')
+                    raise CandidateError('Traffic timed out at this timing candidate',
+                                         reason='timeout')
                 raise CalibrationError('Network diagnostic command timed out')
             try:
                 out, err = process.communicate(timeout=min(0.2, max(0.01, deadline - time.monotonic())))
@@ -595,6 +637,9 @@ class Adapter:
                 (self.root / 'speed').read_text().strip() == '1000' and
                 (self.root / 'duplex').read_text().strip() == 'full')
 
+    def carrier_changes(self):
+        return int((self.root / 'carrier_changes').read_text())
+
     def link_state(self):
         """Carrier and speed for status; an admin-down interface reads as no link."""
         try:
@@ -616,21 +661,59 @@ class Adapter:
                                    'address in Network settings if DHCP cannot complete') from error
         return socket.inet_ntoa(result[20:24])
 
+    def link_problem(self):
+        """Describe a link that is not 1 Gb/s full duplex, as observed."""
+        try:
+            if (self.root / 'carrier').read_text().strip() != '1':
+                return 'no Ethernet link'
+            speed = (self.root / 'speed').read_text().strip()
+            duplex = (self.root / 'duplex').read_text().strip()
+        except OSError:
+            return 'Ethernet link status could not be read'
+        if not speed.isdigit() or int(speed) <= 0:
+            return 'Ethernet link speed is not known yet'
+        return ('Ethernet is connected at %s Mb/s%s; calibration needs 1 Gb/s full duplex'
+                % (speed, ' half duplex' if duplex == 'half' else ''))
+
+    def not_ready(self, address=None, require_address=False):
+        """Why the link cannot carry a test yet, as observed; None when it is ready."""
+        try:
+            ready = self.link_ready()
+        except OSError:
+            return 'Ethernet link status could not be read'
+        if not ready:
+            return self.link_problem()
+        if address is None and not require_address:
+            return None
+        try:
+            current = self.address()
+        except CalibrationError:
+            current = '0.0.0.0'
+        if current == '0.0.0.0':
+            return ('Ethernet has no IPv4 address yet; if DHCP cannot complete, set a manual '
+                    'address in Network settings')
+        if address is not None and current != address:
+            return 'the Ethernet IPv4 address changed from %s to %s' % (address, current)
+        return None
+
     def wait_ready(self, cancel, address=None, poll=None, require_address=False):
         deadline = time.monotonic() + 20
+        problem = 'Ethernet link status could not be read'
         while time.monotonic() < deadline:
             if cancel.wait(0.2):
                 raise Cancelled('Calibration cancelled')
             if poll is not None:
                 poll()
             try:
-                if self.link_ready() and (
-                        self.address() == address if address is not None else
-                        not require_address or self.address() != '0.0.0.0'):
-                    return
-            except (OSError, CalibrationError):
+                problem = self.not_ready(address, require_address)
+            except (OSError, CalibrationError) as error:
+                problem = str(error)
                 continue
-        raise CandidateError('Gigabit link/address did not recover; check cable and switch')
+            if problem is None:
+                return
+        # Report what was observed; a slow or address-less link is not a cable fault.
+        raise CandidateError('Ethernet was not ready within 20 seconds: %s' % problem,
+                             reason='link')
 
     def counters(self):
         result = {key: int((self.root / 'statistics' / key).read_text())
@@ -654,13 +737,22 @@ def adapters():
 
 
 class Job:
+    # Set by the service when recent health showed CRC errors at the current timing; a
+    # short clean check then cannot prove the timing is good.
+    recent_crc = False
+
     def __init__(self, adapter, store, address, port, public, update, backend='iperf3'):
         self.adapter = adapter
         self.store = store
         self.backend = backend
-        if backend != 'iperf3':
+        if backend == HTTPS_BACKEND:
+            if not public or address is not None or port is not None:
+                raise CalibrationError('Automatic calibration uses a fixed public endpoint')
+            self.address, self.port = None, 443
+        elif backend == 'iperf3':
+            self.address, self.port = endpoint(address, port, public, public)
+        else:
             raise CalibrationError('Unsupported traffic backend')
-        self.address, self.port = endpoint(address, port, public, public)
         self.public = public
         self.notify = update
         self.progress = {'phase': 'starting'}
@@ -674,6 +766,8 @@ class Job:
         self.deadline = time.monotonic() + MAX_JOB_SECONDS
         self.scan_probe = False
         self.last_measurement = None
+        self.reference = None
+        self.current_error = None
 
     def report(self, result):
         if 'phase' in result:
@@ -684,7 +778,7 @@ class Job:
         else:
             self.progress.update(result)
         self.progress['elapsed_seconds'] = time.monotonic() - self.operation_started
-        self.progress['server'] = self.address
+        self.progress['server'] = HTTPS_HOST if self.backend == HTTPS_BACKEND else self.address
         self.notify(dict(self.progress))
 
     def wait_ready(self, poll=None, require_address=True):
@@ -694,9 +788,107 @@ class Job:
         finally:
             self.update({'activity': None, 'recovery_deadline': None})
 
-    def settle(self, poll=None):
+    def current_crc_seen(self):
+        """CRC at the timing that was running before the job; the service may retract Good."""
+        started = getattr(self, 'measure_started', None)
+        if getattr(self, 'deferred_crc', None) is not None:
+            # Inside steady(): reconnect noise must not retract Good, so decide afterwards.
+            if not self.deferred_crc:
+                self.deferred_crc.append(started)
+            return
+        hook = getattr(self, 'on_current_crc', None)
+        if hook is not None:
+            hook(started)
+
+    def carrier_count(self):
+        try:
+            return self.adapter.carrier_changes()
+        except (OSError, ValueError, AttributeError):
+            return None
+
+    def reconnected(self, carrier):
+        """Whether the link dropped and came back since carrier was read."""
+        if carrier is None:
+            return False
+        # An unreadable count cannot rule out a reconnect, so it may not justify a scan.
+        return self.carrier_count() != carrier
+
+    def steady(self, measure, poll=None, before_retry=None):
+        """Measure the timing that was running before the job, without reconnect noise.
+
+        A cable bump or switch-port reset during the measurement adds link-training CRC
+        errors, timeouts or a lost address that say nothing about the timing. Such a result
+        is measured again once the link has settled; a second reconnect, a link that does not
+        come back or a new address stops the job with nothing changed.
+        """
+        unsettled = 'Ethernet reconnected during the check of the current timing'
+        carrier = self.carrier_count()
+        address = self.current_address() if carrier is not None else None
+        for attempt in range(2):
+            self.deferred_crc = []
+            try:
+                try:
+                    result = measure()
+                except Cancelled:
+                    raise
+                except Inconclusive as error:
+                    if error.reason == 'budget' or not self.reconnected(carrier):
+                        raise
+                    self.deferred_crc = []
+                    raise Inconclusive(unsettled + ' (%s); nothing was changed' % error,
+                                       reason='reconnected') from error
+                except CalibrationError as error:
+                    if not self.reconnected(carrier):
+                        raise
+                    failure = error
+                else:
+                    # Even a clean result is retaken: evidence from before the reconnect
+                    # and the service's carrier anchor belong to the link that went away.
+                    if not self.reconnected(carrier):
+                        return result
+                    failure = None
+                # Errors from a reconnect are link training, not evidence against the timing.
+                self.deferred_crc = []
+            finally:
+                crc, self.deferred_crc = self.deferred_crc, None
+                if crc:
+                    saved, self.measure_started = getattr(self, 'measure_started', None), crc[0]
+                    try:
+                        self.current_crc_seen()
+                    finally:
+                        self.measure_started = saved
+            if attempt:
+                raise Inconclusive('Ethernet reconnected during both checks of the current '
+                                   'timing; nothing was changed', reason='reconnected') from failure
+            logging.getLogger('ethernet-calibration').warning(
+                'Ethernet reconnected during the check of the current timing; checking again')
+            # CRC seen just before the job belongs to the link that went away.
+            self.recent_crc = False
+            try:
+                self.wait_ready(poll=poll)
+            except CandidateError as error:
+                raise Inconclusive(unsettled + ' and did not come back; nothing was changed',
+                                   reason='reconnected') from error
+            carrier = self.carrier_count()
+            self.settle(poll, RECONNECT_SETTLE_SECONDS)
+            if carrier is None or self.reconnected(carrier) or self.current_address() != address:
+                raise Inconclusive(unsettled + ' and did not settle on the same address; '
+                                   'nothing was changed', reason='reconnected') from failure
+            rebase = getattr(getattr(self, 'on_current_crc', None), 'rebase', None)
+            if rebase is not None:
+                rebase(carrier)
+            if before_retry is not None:
+                before_retry()
+
+    def current_address(self):
+        try:
+            return self.adapter.address()
+        except (OSError, CalibrationError):
+            return None
+
+    def settle(self, poll=None, seconds=None):
         """Skip link-training CRC noise before taking the baseline."""
-        deadline = time.monotonic() + LINK_SETTLE_SECONDS
+        deadline = time.monotonic() + (LINK_SETTLE_SECONDS if seconds is None else seconds)
         while time.monotonic() < deadline:
             if self.cancel.wait(0.2):
                 raise Cancelled('Calibration cancelled')
@@ -710,8 +902,8 @@ class Job:
         if (self.traffic_seconds + seconds > max_seconds or
                 self.traffic_bytes + reserved > max_bytes or
                 time.monotonic() + seconds + 8 * tests + 20 > self.deadline):
-            raise CalibrationError('Calibration inconclusive within traffic/time limits; '
-                                   'use a wired LAN server for extended verification')
+            raise Inconclusive('Calibration time or traffic limit reached; nothing was changed',
+                               reason='budget')
         return reserved
 
     def keepalive(self):
@@ -724,6 +916,17 @@ class Job:
                 return
 
     def test(self, reverse, seconds, source):
+        for attempt in range(SERVER_BUSY_RETRIES + 1):
+            try:
+                return self.measure(reverse, seconds, source)
+            except ServerBusy as error:
+                if attempt == SERVER_BUSY_RETRIES:
+                    raise Inconclusive('The iPerf3 server stayed busy with another test; '
+                                       'nothing was changed', reason='busy') from error
+                if self.cancel.wait(SERVER_BUSY_WAIT_SECONDS):
+                    raise Cancelled('Calibration cancelled')
+
+    def measure(self, reverse, seconds, source):
         # Reserve at gigabit line rate before starting, not after exceeding the cap.
         reserved = self.check_budget(seconds)
         self.traffic_seconds += seconds
@@ -735,6 +938,7 @@ class Job:
         if not onboard_route(route, self.adapter.name):
             raise CalibrationError('Server route does not use the onboard adapter')
         before = self.adapter.counters()
+        self.measure_started = time.monotonic()
         arguments = ['iperf3', '-c', self.address, '-p', str(self.port),
                      '--bind-dev', self.adapter.name, '-B', source, '-J',
                      '--connect-timeout', '3000', '-t', str(seconds)]
@@ -748,6 +952,18 @@ class Job:
                 self.reject_corruption(before)
         try:
             output = run_command(arguments, seconds + 8, self.cancel, allow_failure=True, poll=poll)
+        except CRCError:
+            raise
+        except CandidateError:
+            # A test that timed out with new CRC errors is timing evidence too. A link or
+            # address lost at this timing must still reject only this timing.
+            try:
+                same_link = self.adapter.link_ready() and self.adapter.address() == source
+            except (OSError, CalibrationError):
+                same_link = False
+            if same_link:
+                self.reject_corruption(before)
+            raise
         finally:
             self.update({'activity': None})
         after = self.adapter.counters()
@@ -756,30 +972,196 @@ class Job:
         try:
             result = json.loads(output)
         except ValueError as error:
+            self.reject_corruption(before)
             raise CalibrationError('Malformed iperf3 output') from error
         if isinstance(result, dict) and result.get('error'):
-            message = str(result['error']).lower()
-            if 'timed out' in message or 'timeout' in message:
-                raise CandidateError('Traffic timed out at this timing candidate')
-            raise CalibrationError('Traffic server refused or could not complete the test; no retries')
+            # A test that died with new CRC errors is timing evidence, whatever iperf3 says.
+            self.reject_corruption(before)
+            detail = str(result['error'])
+            message = detail.lower()
+            if 'server is busy' in message:
+                # The server sent nothing; a busy reply must not use up the traffic budget.
+                self.traffic_seconds -= seconds
+                self.traffic_bytes -= reserved
+                raise ServerBusy(detail)
+            if 'refused' in message:
+                raise Inconclusive('The iPerf3 server refused the connection; nothing was '
+                                   'changed. Check that iperf3 -s is running on port %d'
+                                   % self.port, reason='unreachable')
+            if any(text in message for text in ('timed out', 'timeout', 'no route to host',
+                                                'host is unreachable', 'network is unreachable')):
+                raise CandidateError('No reply from the server at this timing (%s)' % detail,
+                                     reason='timeout')
+            # A link that drops mid-test at a bad timing ends the test in many ways.
+            raise CandidateError('The test did not complete at this timing (%s)' % detail)
         evidence = verify_measurement(result, before, after, reverse, seconds)
         self.last_measurement = {'before': before, 'after': after,
                                  'ended': time.monotonic(), 'evidence': evidence}
         return evidence
 
+    def initial_download(self, source):
+        """Allow one longer measurement for a slow start on a CRC-clean link."""
+        try:
+            return self.steady(lambda: self.test(True, 2, source))
+        except CandidateError as error:
+            if error.reason != 'slow' or self.recent_crc:
+                raise
+        return self.steady(lambda: self.test(True, 5, source))
+
     def reachable(self, source):
-        """Fail in seconds, before any timing change, when the server is not listening."""
+        """Measure the current timing before any change; fail in seconds if no server answers.
+
+        A real iperf3 probe instead of a bare TCP connect, so the server logs no protocol
+        error. Packet errors (now or just before the job) mean the current timing may be at
+        fault, so the scan goes ahead. A slow or failed probe without them points at the
+        server or network, so nothing is changed.
+        """
         self.update({'phase': 'checking_server'})
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                probe.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
-                                 self.adapter.name.encode() + b'\0')
-                probe.settimeout(3)
-                probe.bind((source, 0))
-                probe.connect((self.address, self.port))
-        except OSError as error:
-            raise Inconclusive('Cannot reach the iPerf3 server; nothing was changed',
-                               reason='unreachable') from error
+            self.reference = self.initial_download(source)
+        except CRCError as error:
+            self.reference = error
+            self.current_crc_seen()
+        except CandidateError as error:
+            self.reference = error
+            if error.reason == 'timeout':
+                # A dead current timing can time out too; a tiny exchange tells them apart.
+                self.handshake(source)
+            if self.recent_crc:
+                return
+            if error.reason == 'slow':
+                raise Inconclusive('Initial iPerf3 check failed after a retry. %s. Nothing was '
+                                   'changed. %s' % (error, SLOW_PATH), reason='too_slow',
+                                   speed=('probe', int(error.bps), MIN_BPS)) from error
+            if error.reason == 'timeout':
+                raise Inconclusive('The iPerf3 server did not answer a test at the current '
+                                   'timing, which showed no packet errors; nothing was changed',
+                                   reason='unreachable') from error
+            raise Inconclusive('The iPerf3 test at the current timing did not complete (%s) '
+                               'and showed no packet errors; nothing was changed' % error,
+                               reason='unverified') from error
+
+    def keep_current(self, source, index):
+        """Fully verify a current timing whose quick check was clean; return the evidence.
+
+        A working setting is kept rather than swapped for the middle of a window, which
+        could carry traffic more slowly. Only a failing current timing starts the scan.
+        """
+        if not isinstance(self.reference, dict) or self.recent_crc:
+            return None
+        measurements = {}
+        try:
+            for direction, reverse in (('send', False), ('receive', True)):
+                self.update({'phase': 'verifying_' + direction, 'candidate': index,
+                             'verification_round': 1, 'verification_rounds': 1})
+                measurements[direction] = self.steady(lambda: self.test(reverse, 30, source))
+        except CandidateError as error:
+            self.current_error = error
+            if isinstance(error, CRCError):
+                self.current_crc_seen()
+            self.update({'phase': 'verification_failed', 'candidate': index,
+                         'candidate_error': str(error)})
+            if not isinstance(error, CRCError):
+                # Only packet errors show a timing problem; a slow or interrupted test at a
+                # clean timing points at the server or network, so nothing is moved.
+                speed = (direction, int(error.bps), MIN_BPS) if error.reason == 'slow' else None
+                raise Inconclusive('The current timing showed no packet errors but did not pass '
+                                   'the 30-second check (%s); it was kept' % error,
+                                   speed=speed,
+                                   reason={'slow': 'too_slow',
+                                           'timeout': 'unreachable'}.get(error.reason,
+                                                                         'unverified'))
+            return None
+        return measurements
+
+    def handshake(self, source):
+        """Check that the server accepts a connection, with a 1 KB iPerf3 test.
+
+        A bare TCP connect sends no iPerf3 cookie, so the server logs "unable to receive
+        cookie" as if something were wrong. Only a failed connection means the server is
+        unreachable: like the connect it replaces, an accepted connection, a busy reply or
+        a test that then stalls at a poor timing shows that the server is up.
+        """
+        arguments = ['iperf3', '-c', self.address, '-p', str(self.port),
+                     '--bind-dev', self.adapter.name, '-B', source, '-J',
+                     '--connect-timeout', '3000', '-n', '1K', '-l', '1K']
+        try:
+            output = run_command(arguments, 8, self.cancel, allow_failure=True)
+        except CandidateError:
+            # Still running after the 3-second connect timeout, so it connected.
+            return
+        try:
+            result = json.loads(output)
+        except ValueError:
+            return
+        error = str(result.get('error') or '') if isinstance(result, dict) else ''
+        # Not "unable to connect stream": that data connection follows an accepted one.
+        if 'unable to connect to server' in error.lower():
+            raise Inconclusive('Cannot reach the iPerf3 server (%s); nothing was changed'
+                               % error, reason='unreachable')
+
+    @staticmethod
+    def unverified(error):
+        detail = ''
+        if error.reason == 'slow':
+            direction = {'send': 'Upload', 'receive': 'Download'}.get(error.direction, 'Test')
+            detail = ' (%s reached %d Mbit/s, minimum %d Mbit/s)' % (
+                direction, error.bps // 1_000_000, MIN_BPS // 1_000_000)
+        return Inconclusive('No timing passed the 30-second checks%s; the previous setting '
+                            'was kept' % detail, reason='unverified')
+
+    def diagnose(self, outcomes, original=None):
+        """Explain an empty scan; blame the cable only if the current timing also failed on CRC."""
+        evidence = list(outcomes.values()) + [error for error in (self.reference, self.current_error)
+                                              if isinstance(error, CandidateError)]
+        others = [error for index, error in outcomes.items() if index != original]
+        current_crc = self.recent_crc or any(isinstance(error, CRCError)
+                                             for error in (self.reference, self.current_error,
+                                                           outcomes.get(original)))
+        fast_reference = isinstance(self.reference, dict)
+        # A gigabit reference in this job proves the server is fast enough, and then only
+        # the other timings can explain a slow result.
+        path = '' if fast_reference else ' ' + SLOW_PATH
+        slow = [error.bps for error in (others if current_crc or fast_reference else evidence)
+                if error.reason == 'slow']
+        if current_crc and slow:
+            # Both facts matter: the current timing is faulty, but no other timing
+            # was fast enough to prove it better, so nothing can be chosen.
+            return Inconclusive('Packet errors were seen at the current timing, but the other '
+                                'timings reached at most %d Mbit/s download. Calibration needs %d '
+                                'Mbit/s to choose one. Nothing was changed.%s'
+                                % (max(slow) // 1_000_000, MIN_BPS // 1_000_000, path),
+                                reason='too_slow')
+        if slow:
+            subject = 'The other timings' if fast_reference else 'The iPerf3 test'
+            return Inconclusive('%s reached at most %d Mbit/s download without packet errors. '
+                                'Calibration needs %d Mbit/s. Nothing was changed.%s'
+                                % (subject, max(slow) // 1_000_000, MIN_BPS // 1_000_000, path),
+                                reason='too_slow')
+        not_ready = [error for error in others if error.reason == 'link']
+        if current_crc and not_ready:
+            # Timings that never got a usable link are untested, not evidence against the cable.
+            return Inconclusive('Packet errors were seen at the current timing, but %d other '
+                                'timings could not be tested (%s). Nothing was changed'
+                                % (len(not_ready), not_ready[-1]), reason='link')
+        failed = [error for index, error in outcomes.items()
+                  if index != original and error.reason != 'link']
+        if current_crc and failed and all(isinstance(error, CRCError) for error in failed):
+            return CRCError('Packet errors at every timing that carried traffic; nothing was '
+                            'changed. Check the cable or try another switch port',
+                            reason='no_timing')
+        if current_crc and any(isinstance(error, CRCError) for error in failed):
+            # Timings without a reply prove nothing about the cable; the server may have stopped.
+            silent = sum(1 for error in failed if not isinstance(error, CRCError))
+            return Inconclusive('Packet errors were seen at the current timing, but %d other '
+                                'timings got no usable reply from the iPerf3 server, so they '
+                                'could not be compared. Nothing was changed' % silent,
+                                reason='unreachable')
+        if isinstance(self.reference, dict) and not current_crc and not self.recent_crc:
+            return Inconclusive('No timing passed every test with the iPerf3 server; the current '
+                                'timing showed no packet errors and was kept', reason='no_window')
+        return Inconclusive('No timing completed a test with the iPerf3 server; nothing was '
+                            'changed', reason='unreachable')
 
     def reject_corruption(self, before):
         delta = counter_delta(before, self.adapter.counters())
@@ -816,15 +1198,30 @@ class Job:
                                  'oif', self.adapter.name])
             if not onboard_route(route, self.adapter.name):
                 raise CalibrationError('Server route does not leave the onboard adapter')
+            self.reference = self.current_error = None
+            # A link that has only just come up can count training CRC in the first probe.
+            self.settle()
             self.reachable(source)
             capabilities = self.adapter.capabilities()
             original = capabilities['index']
+            # The timing actually running: None for factory registers, which no index matches.
+            current = original if original >= 0 else None
             if original < 0:
                 original = capabilities['default_index']
+            kept = self.keep_current(source, original)
+            if kept is not None:
+                now = self.adapter.capabilities()
+                if any(now.get(key) != capabilities.get(key) for key in ('index', 'generation')):
+                    raise CalibrationError('Ethernet timing changed during verification')
+                self.update({'phase': 'complete', 'index': original, 'changed': False,
+                             'kept': True, 'send_bps': kept['send']['bps'],
+                             'receive_bps': kept['receive']['bps']})
+                return
             self.adapter.write('begin')
             lease = threading.Thread(target=self.keepalive, daemon=True)
             lease.start()
             clean = set()
+            outcomes = {}
             self.scan_probe = True
             for index in range(32):
                 if self.cancel.is_set():
@@ -843,14 +1240,29 @@ class Job:
                 except Cancelled:
                     raise
                 except CandidateError as error:
+                    outcomes[index] = error
                     self.update({'phase': 'scanning', 'candidate': index,
                                  'candidate_error': str(error)})
                     # Measurement failures are candidate evidence, never saved health.
             self.scan_probe = False
+            if isinstance(self.current_error, CRCError) and current is not None:
+                # The current timing failed its 30-second check on CRC; a clean 2-second
+                # probe does not clear it, so the verification tries other timings. Factory
+                # registers are not the same as an explicit set of the default index.
+                clean.discard(current)
+            if not clean:
+                raise self.diagnose(outcomes, current)
+            last_error = None
             for attempt in range(MAX_VERIFICATION_ATTEMPTS):
                 chosen, window = choose_window(clean, original)
                 repetitions = 2 if window[1] - window[0] < 2 else 1
-                self.check_budget(60 * repetitions, 2 * repetitions)
+                try:
+                    self.check_budget(60 * repetitions, 2 * repetitions)
+                except Inconclusive:
+                    if last_error is None:
+                        raise
+                    # A failed attempt already explains the outcome better than the budget.
+                    raise self.unverified(last_error) from last_error
                 self.adapter.write('set ' + str(chosen))
                 rounds = []
                 try:
@@ -877,11 +1289,11 @@ class Job:
                     raise
                 except CandidateError as error:
                     clean.remove(chosen)
+                    last_error = error
                     self.update({'phase': 'verification_failed', 'candidate': chosen,
                                  'candidate_error': str(error)})
                     if attempt + 1 == MAX_VERIFICATION_ATTEMPTS or not clean:
-                        raise CalibrationError('No fully verified timing setting within the '
-                                               'bounded attempts; previous calibration retained') from error
+                        raise self.unverified(error) from error
             if self.lease_error is not None:
                 raise CalibrationError('Driver rollback lease failed')
             profile = {'schema': 1, 'identity': self.adapter.identity, 'index': chosen,
@@ -910,6 +1322,8 @@ class Job:
             # Refresh the evidence; the save keeps the distinct previous timing.
             self.store.save(profile, self.adapter.identity, accept)
             accepted = True
+            # The saved timing may match while the running one moved (e.g. after Use factory).
+            changed = changed or chosen != current
             self.update({'phase': 'complete', 'index': chosen, 'window': window,
                          'changed': changed})
         finally:
@@ -957,6 +1371,14 @@ class ShareJob(Job):
         self.client_bytes = 0
         self.client_seen = None
         self.starved = 0
+        self.fastest = 0
+        self.incumbent_crc = False
+        self.quiet = 0
+        self.not_ready = 0
+        self.lossy = 0
+        self.screened_clean = False
+        self.crc_seen = False
+        self.clean_seen = False
 
     def traffic(self, total):
         if type(total) is not int or total < self.client_bytes:
@@ -1011,12 +1433,14 @@ class ShareJob(Job):
         self.check()
         delta = counter_delta(before, self.adapter.counters())
         if any(value for key, value in delta.items() if key.startswith('crc:')):
+            self.crc_seen = True
             self.update({'candidate': index, 'activity': None,
                          'candidate_error': 'CRC errors detected; skipping this setting'})
             return False
         if replies == 0:
             return None
         if replies < SHARE_PING_MIN_REPLIES:
+            self.lossy += 1
             self.update({'candidate': index, 'activity': None,
                          'candidate_error': 'Packets were lost at this setting'})
             return False
@@ -1028,6 +1452,7 @@ class ShareJob(Job):
         try:
             self.wait_ready(poll=self.check)
         except CandidateError as error:
+            self.not_ready += 1
             self.update({'candidate': index, 'candidate_error': str(error)})
             return False
         self.settle(self.check)
@@ -1043,6 +1468,7 @@ class ShareJob(Job):
             self.check()
             delta = counter_delta(before, self.adapter.counters())
             if any(value for key, value in delta.items() if key.startswith('crc:')):
+                self.crc_seen = True
                 self.update({'candidate': index, 'activity': None,
                              'candidate_error': 'CRC errors detected; skipping this setting'})
                 return False
@@ -1051,24 +1477,31 @@ class ShareJob(Job):
             self.update({'activity': 'traffic', 'traffic_seconds': elapsed,
                          'traffic_target_seconds': SHARE_SCREEN_SECONDS})
             if delta['rx_bytes'] >= SHARE_SCREEN_BYTES and received >= SHARE_SCREEN_BYTES // 2 and elapsed >= 2:
+                self.fastest = max(self.fastest, delta['rx_bytes'] * 8 / elapsed)
+                self.clean_seen = self.screened_clean = True
                 self.update({'activity': None})
                 return True
             if elapsed >= SHARE_SCREEN_SECONDS:
                 if echoed:
                     # The share's TCP may still be backed off; verification waits for it.
+                    self.clean_seen = self.screened_clean = True
                     self.update({'activity': None})
                     return True
                 if received == 0:
                     self.starved += 1
+                # No packet errors here, just no data: the share, not this timing, may be stuck.
+                self.quiet += 1
                 self.update({'candidate': index, 'activity': None,
                              'candidate_error': 'Too little share traffic at this setting'})
                 return False
 
-    def wait_for_share(self):
+    def wait_for_share(self, limit=SHARE_RESUME_SECONDS):
         """Let a backed-off share connection resume before measuring it."""
         before = self.adapter.counters()
+        # CRC caught while waiting belongs to this measurement, not an earlier one.
+        self.measure_started = time.monotonic()
         client = self.client_bytes
-        deadline = time.monotonic() + SHARE_RESUME_SECONDS
+        deadline = time.monotonic() + limit
         self.update({'activity': 'connecting'})
         try:
             while self.client_bytes - client < SHARE_RESUME_BYTES:
@@ -1082,15 +1515,49 @@ class ShareJob(Job):
         finally:
             self.update({'activity': None})
 
+    def baseline(self, index):
+        """Measure the current timing before any change; return its evidence when clean and fast.
+
+        A working setting is kept as it is rather than moved to the middle of a window that
+        the search finds; only CRC errors at the current timing start the search. A share that
+        stalls or runs slowly without packet errors says nothing about the timing.
+        """
+        before = self.adapter.capabilities()
+
+        def measure():
+            self.wait_for_share(SHARE_BASELINE_WAIT_SECONDS)
+            return self.measure_share(index, leased=False)
+
+        try:
+            result = self.steady(measure, poll=self.check)
+        except CRCError:
+            self.crc_seen = self.incumbent_crc = True
+            self.current_crc_seen()
+            return None
+        except Inconclusive as error:
+            # Fresh CRC at this timing plus a slow share can be the same fault; search.
+            if self.recent_crc and error.reason == 'too_slow':
+                return None
+            raise
+        after = self.adapter.capabilities()
+        if any(after.get(key) != before.get(key) for key in ('index', 'generation', 'lease')):
+            raise CalibrationError('Ethernet timing changed during share verification')
+        self.clean_seen = True
+        self.fastest = max(self.fastest, result['bps'])
+        return result
+
     def verify(self, index):
         self.adapter.write('set ' + str(index))
         self.wait_ready(poll=self.check)
         self.settle(self.check)
         self.wait_for_share()
+        return self.measure_share(index)
+
+    def measure_share(self, index, leased=True):
         source = self.adapter.address()
         before = self.adapter.counters()
         client = self.client_bytes
-        started = time.monotonic()
+        started = self.measure_started = time.monotonic()
         while time.monotonic() - started < SHARE_VERIFY_SECONDS:
             if self.cancel.wait(0.2):
                 raise Cancelled('Calibration cancelled')
@@ -1109,13 +1576,20 @@ class ShareJob(Job):
         received = self.client_bytes - client
         bps = delta['rx_bytes'] * 8 / seconds
         if received < MIN_SHARE_BPS * seconds / 8 * .9 or bps < MIN_SHARE_BPS:
-            raise Inconclusive('The share is too slow to test Ethernet; nothing was changed',
-                               reason='too_slow')
+            # Background traffic can inflate RX, while cached reads can inflate Kodi's count.
+            rate = min(round(bps), round(received * 8 / seconds), MIN_SHARE_BPS - 1)
+            if self.fastest >= MIN_SHARE_BPS:
+                # The share was fast at another timing, so this timing is the limit.
+                raise CandidateError('Share download reached %d Mbit/s at this setting'
+                                     % (rate // 1_000_000), reason='slow', bps=rate)
+            raise Inconclusive('Share download reached %d Mbit/s. Calibration needs %d Mbit/s. '
+                               'Nothing was changed' % (rate // 1_000_000, MIN_SHARE_BPS // 1_000_000),
+                               reason='too_slow', speed=('share', rate, MIN_SHARE_BPS))
         if delta['rx_bytes'] < received * .9:
             raise CalibrationError('Share traffic did not use the onboard adapter',
                                    reason='not_onboard')
         cap = self.adapter.capabilities()
-        if cap['index'] != index or not cap['lease']:
+        if leased and (cap['index'] != index or not cap['lease']):
             raise CalibrationError('Ethernet timing changed during share verification')
         self.last_measurement = {'before': before, 'after': after, 'ended': time.monotonic(),
                                  'evidence': {'seconds': seconds}}
@@ -1210,15 +1684,26 @@ class ShareJob(Job):
             self.wait_for_client()
             capabilities = self.adapter.capabilities()
             original = capabilities['index']
+            # The timing actually running: None for factory registers, which no index matches.
+            current = original if original >= 0 else None
             if original < 0:
                 original = capabilities['default_index']
             hints = self.hints(original)
             preferred = hints[0]
+            self.update({'phase': 'share_checking', 'activity': 'traffic'})
+            # A link that has only just come up can count training CRC in the baseline.
+            self.settle(self.check)
+            kept = self.baseline(original)
+            if kept is not None and not self.recent_crc:
+                self.update({'phase': 'complete', 'kind': SHARE_KIND, 'index': original,
+                             'changed': False, 'kept': True, 'receive_bps': kept['bps']})
+                return
             self.adapter.write('begin')
             lease = threading.Thread(target=self.keepalive, daemon=True)
             lease.start()
             tested = {}
             rounds = []
+            failures = []
             for _ in range(MAX_VERIFICATION_ATTEMPTS):
                 self.search(tested, preferred)
                 run = self.bounded(tested, preferred) or self.segment(tested, preferred)
@@ -1238,14 +1723,33 @@ class ShareJob(Job):
                 except CandidateError as error:
                     rounds = []
                     tested[chosen] = False
+                    failures.append(error)
+                    if isinstance(error, CRCError):
+                        self.crc_seen = True
                     self.update({'phase': 'verification_failed', 'candidate': chosen,
                                  'candidate_error': str(error)})
             if not rounds:
                 if tested and self.starved == len(tested):
                     raise Inconclusive('Kodi could not read the share at any setting; '
                                        'nothing was changed', reason='no_traffic')
-                raise CRCError('No timing worked; check the cable or try another switch port',
-                               reason='no_timing')
+                if failures and all(error.reason == 'slow' for error in failures):
+                    # The screens were clean and only the share's speed failed the 30-second
+                    # checks, so the cable is not the explanation.
+                    best = max(error.bps for error in failures)
+                    raise Inconclusive('Share downloads reached at most %d Mbit/s during verification. '
+                                       'Calibration needs %d Mbit/s. Nothing was changed'
+                                       % (best // 1_000_000, MIN_SHARE_BPS // 1_000_000),
+                                       reason='slow_timings', speed=('share', best, MIN_SHARE_BPS))
+                if (self.crc_seen and not self.quiet and not self.not_ready and not self.lossy and
+                        not self.screened_clean and
+                        all(isinstance(error, CRCError) for error in failures) and
+                        (self.incumbent_crc or not self.clean_seen)):
+                    # Every timing failed on packet errors, so the errors are the problem rather
+                    # than a stalled share, lost echoes or a timing that was never verified.
+                    raise CRCError('No timing worked; check the cable or try another switch port',
+                                   reason='no_timing')
+                raise Inconclusive('No setting carried the share without problems; nothing '
+                                   'was changed', reason='no_clean')
             profile = {'schema': 5, 'kind': SHARE_KIND, 'identity': self.adapter.identity,
                        'index': chosen, 'window': window, 'verified_at': int(time.time()),
                        'verification': {'rounds': rounds}}
@@ -1276,7 +1780,7 @@ class ShareJob(Job):
                 accept()
             accepted = True
             self.update({'phase': 'complete', 'kind': SHARE_KIND, 'index': chosen,
-                         'window': window, 'changed': changed, 'receive_bps': rounds[-1]['bps'],
+                         'window': window, 'changed': changed or chosen != current, 'receive_bps': rounds[-1]['bps'],
                          'profile': {'margin': 'reduced' if repetitions == 2 else 'normal'}})
         finally:
             self.lease_stop.set()
@@ -1404,8 +1908,13 @@ class DiagnosticReceiver:
 class DiagnosticJob(Job):
     attempt_seconds = PUBLIC_SECONDS
     attempt_payload = PUBLIC_PAYLOAD
+    # Set while measuring the timing that was running before the job.
+    incumbent = False
 
     def receiver(self, source):
+        if self.backend == HTTPS_BACKEND:
+            from https_receive import HTTPSReceiver
+            return HTTPSReceiver(self, source)
         return DiagnosticReceiver(self, source)
 
     def route(self):
@@ -1435,11 +1944,15 @@ class DiagnosticJob(Job):
             raise CalibrationError('Selected onboard link/address changed')
 
     def prepare(self):
+        if self.backend == HTTPS_BACKEND:
+            from https_receive import resolve_server
+            self.update({'phase': 'resolving'})
+            self.address = resolve_server(self.cancel, self.deadline)
         self.source = self.adapter.address()
         if self.address in [item.address() for item in adapters()]:
             raise CalibrationError('The test server must be another machine')
         if not self.adapter.link_ready():
-            raise CalibrationError('Onboard Ethernet link is unavailable')
+            raise CalibrationError(self.adapter.link_problem(), reason='link')
         route = self.route()
         if not onboard_route(route, self.adapter.name):
             raise CalibrationError('Server route does not use the onboard adapter')
@@ -1454,22 +1967,27 @@ class DiagnosticJob(Job):
         self.before = self.adapter.counters()
         self.sampled = time.monotonic()
         started = self.sampled
-        self.started = started
+        self.started = self.measure_started = started
         receiver = self.receiver(self.source)
         self.current_receiver = receiver
         try:
             duration = receiver.run()
         except CRCError:
             duration = time.monotonic() - (receiver.started or started)
+            if self.incumbent:
+                # Before any later link or counter check can fail and lose the evidence.
+                self.current_crc_seen()
         finally:
             self.traffic_bytes += receiver.received
             self.current_receiver = None
             self.update({'activity': None})
         after = self.adapter.counters()
         delta = counter_delta(self.before, after)
+        errors = max((value for key, value in delta.items() if key.startswith('crc:')), default=0)
+        if errors and self.incumbent:
+            self.current_crc_seen()
         if not self.adapter.link_ready() or self.adapter.address() != self.source:
             raise CalibrationError('Selected onboard link/address changed')
-        errors = max((value for key, value in delta.items() if key.startswith('crc:')), default=0)
         if delta['rx_bytes'] < receiver.received * .9:
             raise CalibrationError('Error-check traffic did not use the onboard adapter')
         rate = receiver.received * 8 / max(duration, .001)
@@ -1479,6 +1997,15 @@ class DiagnosticJob(Job):
             PUBLIC_RATE * .8 <= rate <= PUBLIC_RATE * 1.2) else 'inconclusive')
         self.last_measurement = {'before': self.before, 'after': after, 'started': started,
                                  'ended': time.monotonic(), 'evidence': {'seconds': duration}}
+        if self.backend == HTTPS_BACKEND and state == 'no_errors':
+            # Paced reads alone could drain data buffered earlier in the test.
+            transport = receiver.evidence
+            if (not transport or receiver.received != self.attempt_payload or
+                    not seconds * .9 <= transport['tcp_progress_seconds'] <= seconds * 1.05 or
+                    transport['tcp_unique_received_bytes'] < receiver.received * .9):
+                state = 'inconclusive'
+            else:
+                self.last_measurement['transport'] = transport
         return {
             'state': state, 'bytes': receiver.received, 'seconds': duration,
             'rate_bps': rate, 'crc_delta': errors, 'gigabit_verified': False, 'saved': False,
@@ -1601,6 +2128,9 @@ class PublicRepairJob(DiagnosticJob):
                 'crc_delta': 0, 'rx_bytes': observation['after']['rx_bytes'] - observation['before']['rx_bytes'],
                 'source': self.source, 'interface': self.adapter.name, 'index': index,
                 'generation': cap['generation']}
+        if self.backend == HTTPS_BACKEND:
+            evidence['application_bps'] = evidence.pop('bps')
+            evidence.update(observation['transport'])
         return evidence
 
     def run(self):
@@ -1613,10 +2143,16 @@ class PublicRepairJob(DiagnosticJob):
             self.reserve(PUBLIC_SECONDS)
             initial_cap = self.adapter.capabilities()
             self.update({'phase': 'diagnosing'})
-            initial = self.measure()
+            self.incumbent = True
+            try:
+                initial = self.steady(self.measure,
+                                      before_retry=lambda: self.reserve(PUBLIC_SECONDS))
+            finally:
+                self.incumbent = False
             if initial['state'] != 'corruption':
                 self.update({'phase': 'diagnostic_complete', 'diagnostic': initial})
                 return
+            self.initial_crc = True
             cap = self.adapter.capabilities()
             if (cap['index'] != initial_cap['index'] or cap['lease'] or
                     cap['generation'] != self.last_measurement['after']['generation'] or
@@ -1676,6 +2212,8 @@ class PublicRepairJob(DiagnosticJob):
                 profile = {'schema': 2, 'kind': 'public_error_checked',
                            'identity': self.adapter.identity, 'index': index,
                            'verified_at': int(time.time()), 'verification': {'rounds': rounds}}
+                if self.backend == HTTPS_BACKEND:
+                    profile.update(schema=4, traffic_backend=HTTPS_BACKEND)
                 self.update({'phase': 'saving', 'candidate': index})
                 self.lease_stop.set()
                 lease.join()
@@ -1702,20 +2240,144 @@ class PublicRepairJob(DiagnosticJob):
 
 
 class Health:
-    def __init__(self):
-        self.baseline = None
-        self.state = {'state': 'unknown'}
-        self.identity = None
+    """Recent onboard receive evidence, plus the last verdict that outlives it.
+
+    ``state`` is the current window's evidence; jobs and recent-CRC checks use only that.
+    ``verdict`` keeps the last healthy or corrupt window until a later window shows the
+    other. Quiet periods, replugs, timing changes and restarts do not clear it, and
+    ``report()`` shows it to the user.
+    """
+
+    def __init__(self, store=None):
+        self.store = store
+        self.verdict = self.load_verdict()
+        # A loaded record counts as just written, so a restart does not rewrite flash at once.
+        self.persisted = (time.monotonic(), self.verdict['state']) if self.verdict else None
+        self.unsaved = False
+        self.failed = None
+        self.reset()
+
+    @property
+    def good(self):
+        return self.verdict if self.verdict is not None and self.verdict['state'] == 'healthy' else None
+
+    @property
+    def state(self):
+        return self._state
+
+    @state.setter
+    def state(self, value):
+        self._state = value
+        if value.get('state') in ('healthy', 'corruption'):
+            self.retain(value)
+
+    def load_verdict(self):
+        if self.store is None:
+            return None
+        try:
+            record = self.store.load(HEALTH_RECORD)
+        except CalibrationError as error:
+            logging.getLogger('ethernet-calibration').warning('Ignoring unreadable Ethernet health record: %s', error)
+            return None
+        if not isinstance(record, dict) or type(record.get('measured_at')) is not int:
+            return None
+        crc = record.get('crc_delta')
+        if not ((record.get('state') == 'healthy' and crc == 0) or
+                (record.get('state') == 'corruption' and (crc is None or type(crc) is int and crc > 0))):
+            return None
+        return {key: record[key] for key in HEALTH_VERDICT_KEYS if key in record}
+
+    def retain(self, value):
+        if value['state'] == 'healthy' and (value.get('crc_delta', 0) != 0 or
+                                            type(value.get('measured_at')) is not int):
+            return
+        verdict = {key: value[key] for key in HEALTH_VERDICT_KEYS if key in value}
+        if type(verdict.get('measured_at')) is not int:
+            verdict['measured_at'] = int(time.time())
+        if verdict['state'] == 'corruption' and not (type(verdict.get('crc_delta')) is int and
+                                                     verdict['crc_delta'] > 0):
+            verdict.pop('crc_delta', None)
+        self.verdict = verdict
+        self.save()
+
+    def invalidate(self):
+        """A job saw CRC at the timing that was running before it: Good no longer holds."""
+        if self.verdict is None or self.verdict['state'] == 'healthy':
+            self.verdict = {'state': 'corruption', 'measured_at': int(time.time())}
+        else:
+            # Errors seen again: show their new time, written now rather than after the throttle.
+            self.verdict = dict(self.verdict, measured_at=int(time.time()))
+            self.unsaved = True
+        self.save()
+
+    def clear_corruption(self):
+        """A calibration finished at a verified timing, so CRC seen before it is out of date."""
+        if self.verdict is not None and self.verdict['state'] == 'corruption':
+            self.verdict = None
+            self.save()
+
+    def save(self):
+        if self.store is None or (self.verdict is None and self.persisted is None):
+            self.unsaved = False
+            return
+        now = time.monotonic()
+        # 'none' is never loaded, but overwrites a stale verdict where a delete could fail.
+        record = self.verdict or {'state': 'none'}
+        state = record['state']
+        # Streaming refreshes the verdict every minute; only rewrite flash every few minutes.
+        if (not self.unsaved and self.persisted is not None and self.persisted[1] == state and
+                now - self.persisted[0] < HEALTH_PERSIST_SECONDS):
+            return
+        if (self.unsaved and self.failed is not None and self.failed[1] == state and
+                now - self.failed[0] < HEALTH_RETRY_SECONDS):
+            return
+        try:
+            self.store.replace(HEALTH_RECORD, record)
+        except OSError as error:
+            # Retried from later samples until it is written; reported once per failure run.
+            self.unsaved = True
+            logger = logging.getLogger('ethernet-calibration')
+            (logger.debug if self.failed is not None else logger.error)(
+                'Cannot save Ethernet health record: %s', error)
+            self.failed = now, state
+            if state != 'healthy':
+                try:
+                    # An older healthy record must not bring Good back after a restart.
+                    self.store.remove(HEALTH_RECORD)
+                except OSError:
+                    pass
+            return
+        self.unsaved = False
+        self.failed = None
+        self.persisted = now, state
+
+    def report(self):
+        """What the user sees: corruption or no link now, else the retained verdict."""
+        if self.state.get('state') in ('corruption', 'link_down') or self.verdict is None:
+            return dict(self.state)
+        return dict(self.verdict, retained=True)
 
     def reset(self):
         self.baseline = None
         self.state = {'state': 'unknown'}
         self.identity = None
+        self.settle_until = None
+        self.carrier_changes = None
+
+    def rebaseline(self, now, counters):
+        """Start a window that ignores link-training CRC (as the jobs' settle() does)."""
+        self.baseline = now, counters
+        self.settle_until = now + HEALTH_SETTLE_SECONDS
 
     def verified(self, adapter, observation):
         """Seed recent health from the just-completed, verified receive leg."""
         self.reset()
         self.identity = adapter.identity
+        try:
+            # Without it, a replug before the next sample would look like fresh corruption.
+            self.carrier_changes = adapter.carrier_changes()
+        except (AttributeError, OSError, ValueError):
+            pass
         self.baseline = observation['ended'], observation['after']
         delta = counter_delta(observation['before'], observation['after'])
         self.state = {'state': 'healthy', 'window_seconds': observation['evidence']['seconds'],
@@ -1723,6 +2385,8 @@ class Health:
                       'measured_at': int(time.time())}
 
     def sample(self, adapter, now):
+        if self.unsaved:
+            self.save()
         if self.identity is not None and self.identity != adapter.identity:
             self.reset()
         self.identity = adapter.identity
@@ -1738,8 +2402,20 @@ class Health:
             self.state = {'state': 'link_down'}
             return
         counters = adapter.counters()
+        try:
+            carrier_changes = adapter.carrier_changes()
+        except (AttributeError, OSError, ValueError):
+            carrier_changes = None
+        replugged = (carrier_changes is not None and self.carrier_changes is not None and
+                     carrier_changes != self.carrier_changes)
+        # Counters seeded by a job without a carrier count could span an unseen replug.
+        unanchored = (carrier_changes is not None and self.carrier_changes is None and
+                      self.baseline is not None)
+        if carrier_changes is not None:
+            # Keep the last good count through a failed read so a replug is still noticed.
+            self.carrier_changes = carrier_changes
         if self.baseline is None:
-            self.baseline = now, counters
+            self.rebaseline(now, counters)
             if self.state['state'] == 'link_down':
                 self.state = {'state': 'unknown'}
             return
@@ -1748,17 +2424,41 @@ class Health:
             delta = counter_delta(previous, counters)
         except CalibrationError:
             self.reset()
-            self.baseline = now, counters
+            self.carrier_changes = carrier_changes
+            self.rebaseline(now, counters)
             return
+        if replugged:
+            # CRC from before the link dropped says nothing about the new link.
+            self.state = {'state': 'unknown'}
+            self.rebaseline(now, counters)
+            return
+        if unanchored:
+            if self.state.get('state') == 'corruption':
+                # CRC counted since then may be link training, so it can't authorize a move.
+                self.state = {key: value for key, value in self.state.items()
+                              if key not in ('generation', 'measured_at')}
+            self.rebaseline(now, counters)
+            return
+        if self.settle_until is not None:
+            if started < self.settle_until:
+                # The window began while the link was still training (or re-plugged), so its
+                # CRC is noise: start counting again from this sample, keeping the state.
+                self.baseline = now, counters
+                if now >= self.settle_until:
+                    self.settle_until = None
+                return
+            self.settle_until = None
         errors = max((value for key, value in delta.items() if key.startswith('crc:')), default=0)
         if errors:
             self.state = {'state': 'corruption', 'window_seconds': now - started,
                           'crc_delta': errors, 'rx_bytes': delta['rx_bytes'],
-                          'measured_at': int(time.time())}
+                          'measured_at': int(time.time()),
+                          'generation': counters.get('generation')}
         if now - started >= 60:
             state = 'corruption' if errors else (
                 'healthy' if delta['rx_bytes'] >= MIN_HEALTH_BYTES else 'insufficient_traffic')
             self.state = {'state': state, 'window_seconds': now - started,
                           'crc_delta': errors, 'rx_bytes': delta['rx_bytes'],
-                          'measured_at': int(time.time())}
+                          'measured_at': int(time.time()),
+                          'generation': counters.get('generation')}
             self.baseline = now, counters

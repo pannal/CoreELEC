@@ -1,0 +1,45 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: tools.jre.zulu\n"
+"Language: en_GB\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+
+msgctxt "#32000"
+msgid "Installed Java runtime"
+msgstr ""
+
+msgctxt "#32001"
+msgid "Blu-ray menu files"
+msgstr ""
+
+msgctxt "#32002"
+msgid "System image"
+msgstr ""
+
+msgctxt "#32003"
+msgid "Add-on"
+msgstr ""
+
+msgctxt "#32004"
+msgid "Missing or unreadable"
+msgstr ""
+
+msgctxt "#32005"
+msgid "Restart Kodi to load the Java environment."
+msgstr ""
+
+msgctxt "#32006"
+msgid "Reinstall the add-on and restart Kodi."
+msgstr ""
+
+msgctxt "#32007"
+msgid "The system image needs a matching pair of libbluray JAR files."
+msgstr ""
+
+msgctxt "#32008"
+msgid "Files found. Restart Kodi after installing or updating Java."
+msgstr ""
+
+msgctxt "#32009"
+msgid "This Java runtime requires p3i Amlogic-ng (32-bit ARM)."
+msgstr ""

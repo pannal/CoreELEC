@@ -1,8 +1,35 @@
 #!/bin/sh
 
-REGDOMAIN=
 REGDOMAIN_CONF="/storage/.cache/regdomain.conf"
-[ -r "$REGDOMAIN_CONF" ] && . "$REGDOMAIN_CONF"
+REGDOMAIN=
+if [ -f "$REGDOMAIN_CONF" ] && [ -r "$REGDOMAIN_CONF" ]; then
+  setting=$(cat "$REGDOMAIN_CONF")
+  case "$setting" in
+    REGDOMAIN=[A-Z][A-Z]|REGDOMAIN=00) REGDOMAIN=${setting#REGDOMAIN=} ;;
+  esac
+fi
+
+prepare_dhd_regdomain() {
+  options=/run/modprobe.d/90-dhd_sdio-regdomain.conf
+  if [ -z "$REGDOMAIN" ] || [ "$REGDOMAIN" = "00" ]; then
+    rm -f "$options"
+    return
+  fi
+
+  mkdir -p /run/modprobe.d || return 1
+  printf 'options dhd_sdio regdomain=%s\n' "$REGDOMAIN" > "$options.$$" &&
+    mv -f "$options.$$" "$options" && return 0
+  rm -f "$options.$$"
+  return 1
+}
+
+# Self-managed DHD radios need the country before firmware initialization.
+# Refresh the option on settings changes too, for the next module load.
+if [ -d "/usr/lib/modules/$(uname -r)/ap6275s-aml" ]; then
+  prepare_dhd_regdomain || echo "setregdomain: failed to prepare DHD options" >&2
+fi
+
+[ "$1" = "--prepare" ] && exit 0
 [ -z "$REGDOMAIN" ] && exit 0
 
 exec /usr/sbin/iw reg set "$REGDOMAIN"

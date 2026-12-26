@@ -1,0 +1,112 @@
+Clear per-document state before reader reuse (CVE-2026-137067,
+CVE-2026-137068 and CVE-2026-137069). Adapted from Pu Cheng's proposed
+https://gitlab.gnome.org/GNOME/libxml2/-/merge_requests/503
+at 856a4c9c400540cb03aab8edfd5881090a0e700c.
+
+Also clear the freed input on close and use the document encoding when
+the walker has no parser input (CVE-2026-137073 and CVE-2026-137074).
+https://gitlab.gnome.org/GNOME/libxml2/-/issues/1212
+
+--- a/xmlreader.c
++++ b/xmlreader.c
+@@ -2247,22 +2247,9 @@ xmlFreeTextReader(xmlTextReaderPtr reade
+  *									*
+  ************************************************************************/
+ 
+-/**
+- * xmlTextReaderClose:
+- * @reader:  the xmlTextReaderPtr used
+- *
+- * This method releases any resources allocated by the current instance
+- * changes the state to Closed and close any underlying input.
+- *
+- * Returns 0 or -1 in case of error
+- */
+-int
+-xmlTextReaderClose(xmlTextReaderPtr reader) {
+-    if (reader == NULL)
+-	return(-1);
+-    reader->node = NULL;
+-    reader->curnode = NULL;
+-    reader->mode = XML_TEXTREADER_MODE_CLOSED;
++/* Release per-document state before closing or resetting the parser. */
++static void
++xmlTextReaderFreeDocState(xmlTextReaderPtr reader) {
+     if (reader->faketext != NULL) {
+         xmlFreeNode(reader->faketext);
+         reader->faketext = NULL;
+@@ -2280,15 +2267,36 @@ xmlTextReaderClose(xmlTextReaderPtr read
+ 	    reader->ctxt->vctxt.vstateMax = 0;
+ 	}
+ #endif /* LIBXML_VALID_ENABLED */
+-	xmlStopParser(reader->ctxt);
+ 	if (reader->ctxt->myDoc != NULL) {
+ 	    if (reader->preserve == 0)
+ 		xmlTextReaderFreeDoc(reader, reader->ctxt->myDoc);
+ 	    reader->ctxt->myDoc = NULL;
+ 	}
+     }
++}
++
++/**
++ * xmlTextReaderClose:
++ * @reader:  the xmlTextReaderPtr used
++ *
++ * This method releases any resources allocated by the current instance
++ * changes the state to Closed and close any underlying input.
++ *
++ * Returns 0 or -1 in case of error
++ */
++int
++xmlTextReaderClose(xmlTextReaderPtr reader) {
++    if (reader == NULL)
++	return(-1);
++    reader->node = NULL;
++    reader->curnode = NULL;
++    reader->mode = XML_TEXTREADER_MODE_CLOSED;
++    xmlTextReaderFreeDocState(reader);
++    if (reader->ctxt != NULL)
++        xmlStopParser(reader->ctxt);
+     if ((reader->input != NULL)  && (reader->allocs & XML_TEXTREADER_INPUT)) {
+ 	xmlFreeParserInputBuffer(reader->input);
++	reader->input = NULL;
+ 	reader->allocs -= XML_TEXTREADER_INPUT;
+     }
+     return(0);
+@@ -2944,7 +2952,7 @@ xmlTextReaderConstEncoding(xmlTextReader
+     if (reader == NULL)
+         return(NULL);
+ 
+-    if (reader->ctxt != NULL)
++    if ((reader->ctxt != NULL) && (reader->ctxt->input != NULL))
+         encoding = xmlGetActualEncoding(reader->ctxt);
+     else if (reader->doc != NULL)
+         encoding = reader->doc->encoding;
+@@ -4918,6 +4926,7 @@ xmlTextReaderSetup(xmlTextReaderPtr read
+     reader->sax->cdataBlock = xmlTextReaderCDataBlock;
+ 
+     reader->mode = XML_TEXTREADER_MODE_INITIAL;
++    reader->state = XML_TEXTREADER_START;
+     reader->node = NULL;
+     reader->curnode = NULL;
+     if (input != NULL) {
+@@ -4944,6 +4953,9 @@ xmlTextReaderSetup(xmlTextReaderPtr read
+ 	    xmlParserInputPtr inputStream;
+ 	    xmlParserInputBufferPtr buf;
+ 
++	    xmlTextReaderFreeDocState(reader);
++	    reader->preserve = 0;
++	    reader->preserves = 0;
+ 	    xmlCtxtReset(reader->ctxt);
+ 	    buf = xmlAllocParserInputBuffer(XML_CHAR_ENCODING_NONE);
+ 	    if (buf == NULL) return(-1);
+@@ -5315,6 +5327,9 @@ xmlReaderNewWalker(xmlTextReaderPtr read
+     if (reader->input != NULL) {
+         xmlFreeParserInputBuffer(reader->input);
+     }
++    xmlTextReaderFreeDocState(reader);
++    reader->preserve = 0;
++    reader->preserves = 0;
+     if (reader->ctxt != NULL) {
+ 	xmlCtxtReset(reader->ctxt);
+     }

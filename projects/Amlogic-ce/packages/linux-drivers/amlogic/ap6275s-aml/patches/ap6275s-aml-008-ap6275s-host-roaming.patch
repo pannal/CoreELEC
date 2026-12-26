@@ -1,0 +1,103 @@
+Subject: [PATCH] wifi: Let wpa_supplicant select APs when AP6275S roaming is off
+
+Advertising firmware roaming makes wpa_supplicant send only a BSSID
+hint and skip background scans and roaming within the same network.
+On BCM43752 rev 2 the default roam_off=1 leaves that work undone.
+
+Read just the board's roam_off setting before registering the wiphy.
+Keep the existing behavior for explicit firmware AP selection, enabled
+firmware roaming and other chips. Leave scan ranking to wpa_supplicant.
+
+--- a/bcmdhd.101.10.591.x/dhd_config.c
++++ b/bcmdhd.101.10.591.x/dhd_config.c
+@@ -5427,8 +5427,8 @@
+ 	return true;
+ }
+ 
+-int
+-dhd_conf_read_config(dhd_pub_t *dhd, char *conf_path)
++static int
++dhd_conf_parse_config(dhd_pub_t *dhd, char *conf_path, bool roam_only)
+ {
+ 	FWPKG_FILE *fw = NULL;
+ 	fwpkg_info_t confpkg;
+@@ -5442,7 +5442,8 @@
+ 	len = fwpkg_open_firmware_img(&fw, &confpkg, FWPKG_TAG_ZERO, conf_path,
+ 		__FUNCTION__);
+ 	if (len <= 0) {
+-		CONFIG_MSG("Ignore config file %s\n", conf_path);
++		if (!roam_only)
++			CONFIG_MSG("Ignore config file %s\n", conf_path);
+ 		goto err;
+ 	}
+ 
+@@ -5491,6 +5492,12 @@
+ 			dhd_conf_read_chiprev(dhd, &chip_match, pick, len_param);
+ 			if (!chip_match)
+ 				continue;
++
++			if (roam_only) {
++				if (!strncmp(pick, "roam_off=", sizeof("roam_off=") - 1))
++					dhd_conf_read_roam_params(dhd, pick, len_param);
++				continue;
++			}
+ 
+ 			if (dhd_conf_read_log_level(dhd, pick, len_param))
+ 				continue;
+@@ -5554,6 +5561,25 @@
+ 	return bcmerror;
+ }
+ 
++int
++dhd_conf_read_config(dhd_pub_t *dhd, char *conf_path)
++{
++	return dhd_conf_parse_config(dhd, conf_path, false);
++}
++
++bool
++dhd_conf_advertise_fw_roam(dhd_pub_t *dhd)
++{
++	if (dhd->conf->chip != BCM43752_CHIP_ID || dhd->conf->chiprev != 2)
++		return true;
++
++	/* The supplicant reads wiphy capabilities before opening the interface.
++	 * Honor a board's roam_off override without applying other settings early.
++	 */
++	dhd_conf_parse_config(dhd, dhd->info->conf_path, true);
++	return !dhd->conf->roam_off;
++}
++
+ #if defined(BCMSDIO) || defined(BCMPCIE)
+ void
+ dhd_conf_set_devid(dhd_pub_t *dhd)
+--- a/bcmdhd.101.10.591.x/dhd_config.h
++++ b/bcmdhd.101.10.591.x/dhd_config.h
+@@ -466,6 +466,7 @@
+ void dhd_conf_enable_packet_filter(int value, dhd_pub_t *dhd);
+ void dhd_conf_set_packet_filter(dhd_pub_t *dhd);
+ int dhd_conf_read_config(dhd_pub_t *dhd, char *conf_path);
++bool dhd_conf_advertise_fw_roam(dhd_pub_t *dhd);
+ int dhd_conf_set_chiprev(dhd_pub_t *dhd, uint chip, uint chiprev);
+ uint dhd_conf_get_chip(void *context);
+ uint dhd_conf_get_chiprev(void *context);
+--- a/bcmdhd.101.10.591.x/wl_cfg80211.c
++++ b/bcmdhd.101.10.591.x/wl_cfg80211.c
+@@ -13652,14 +13652,11 @@
+ #endif
+ 		WIPHY_FLAG_4ADDR_STATION;
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 15, 0))
+-	/*
+-	 * If FW ROAM flag is advertised, upper layer doesn't provide the
+-	 * bssid & freq in the connect command. However, kernel ver >= 3.15,
+-	 * provides bssid_hint & freq_hint which can be used by the firmware.
+-	 * fw_ap_select variable determines whether FW selects the AP or the
+-	 * user space selects the target AP within the given ESS.
++	/* With FW_ROAM, wpa_supplicant only hints at a BSSID and skips
++	 * background scanning and roaming between APs on the same SSID.
+ 	 */
+-	wdev->wiphy->flags |= WIPHY_FLAG_SUPPORTS_FW_ROAM;
++	if (fw_ap_select || dhd_conf_advertise_fw_roam(dhd))
++		wdev->wiphy->flags |= WIPHY_FLAG_SUPPORTS_FW_ROAM;
+ #endif /* (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 15, 0) */
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 3, 0)) || defined(WL_COMPAT_WIRELESS)
+ 	/* this flag should be added to support wpa_supplicant 1.0+ */

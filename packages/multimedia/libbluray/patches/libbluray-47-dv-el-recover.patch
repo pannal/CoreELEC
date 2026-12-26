@@ -1,0 +1,237 @@
+From: samurihl <samurihl@gmail.com>
+Subject: [PATCH] read: recover the DV enhancement unit ahead of a base-layer seek
+
+Adapted from SamuriHL/CoreELEC samurihl-ce22 libbluray-04.
+Keep clip and title positions at the navigation target during preroll.
+Limit recovery to the UHD HEVC PID pair recognized by p3i and mask
+unrelated packets before applying the playitem timestamp filter.
+
+--- a/src/libbluray/bluray.c
++++ b/src/libbluray/bluray.c
+@@ -89,6 +89,10 @@
+     uint8_t         eof_hit;
+     uint8_t         encrypted_block_cnt;
+     uint8_t         seek_flag;  /* used to fine-tune first read after seek */
++
++    /* Additional physical bytes before the logical BL seek point. */
++    uint32_t        el_prefix;
++    uint16_t        el_pid;
+ 
+     M2TS_FILTER    *m2ts_filter;
+ } BD_STREAM;
+@@ -648,6 +652,60 @@
+     m2ts_filter_close(&st->m2ts_filter);
+ }
+ 
++/* The UHD EP map indexes the base IDR. Its enhancement access unit
++ * can start earlier in the file. Restrict recovery to the same in-mux
++ * HEVC pair that Kodi recognizes on disc. */
++static uint16_t _clip_dv_el_pid(const NAV_CLIP *clip)
++{
++    const struct clpi_cl *cl = clip ? clip->cl : NULL;
++    unsigned ii, jj;
++
++    for (ii = 0; cl && ii < cl->program.num_prog; ++ii) {
++        const CLPI_PROG *prog = &cl->program.progs[ii];
++        int bl = 0, el = 0;
++        for (jj = 0; jj < prog->num_streams; ++jj) {
++            const CLPI_PROG_STREAM *s = &prog->streams[jj];
++            if (s->coding_type == 0x24) {
++                bl |= s->pid == HDMV_PID_VIDEO;
++                el |= s->pid == 0x1015;
++            }
++        }
++        if (bl && el) {
++            return 0x1015;
++        }
++    }
++    return 0;
++}
++
++static void _init_el_recover(BD_STREAM *st, uint32_t target_pkt)
++{
++    /* At most 768 KiB. Keep clip_pos at the requested packet for PSR,
++     * chapter and angle lookups. Only the physical read starts earlier. */
++    const uint32_t packets = target_pkt > 4096 ? 4096 : target_pkt;
++    st->el_prefix = st->el_pid ? packets * 192 : 0;
++    st->clip_block_pos = ((st->clip_pos - st->el_prefix) / 6144) * 6144;
++}
++
++static void _filter_el_prefix(const BD_STREAM *st, uint8_t *buf)
++{
++    uint64_t pos = st->clip_block_pos - 6144;
++    unsigned off;
++    for (off = 0; off < 6144 && pos + off < st->clip_pos; off += 192) {
++        uint8_t *pkt = buf + off;
++        if (TS_PID(pkt) > HDMV_PID_PCR && TS_PID(pkt) != st->el_pid) {
++            pkt[5] |= 0x1f;
++            pkt[6] = 0xff;
++        }
++    }
++}
++
++static void _skip_clip_bytes(BD_STREAM *st, unsigned len)
++{
++    unsigned extra = len < st->el_prefix ? len : st->el_prefix;
++    st->el_prefix -= extra;
++    st->clip_pos += len - extra;
++}
++
+ static int _open_m2ts(BLURAY *bd, BD_STREAM *st)
+ {
+     _close_m2ts(st);
+@@ -660,7 +718,8 @@
+ 
+     st->clip_size = 0;
+     st->clip_pos = (uint64_t)st->clip->start_pkt * 192;
+-    st->clip_block_pos = (st->clip_pos / 6144) * 6144;
++    st->el_pid = st == &bd->st0 ? _clip_dv_el_pid(st->clip) : 0;
++    _init_el_recover(st, st->clip->start_pkt);
+     st->eof_hit = 0;
+     st->encrypted_block_cnt = 0;
+ 
+@@ -688,7 +747,8 @@
+                 st->m2ts_filter = m2ts_filter_init((int64_t)st->clip->in_time << 1,
+                                                    (int64_t)st->clip->out_time << 1,
+                                                    stn->num_video, stn->num_audio,
+-                                                   stn->num_ig, stn->num_pg);
++                                                   stn->num_ig, stn->num_pg,
++                                                   st->el_pid);
+ 
+                 _update_clip_psrs(bd, st->clip);
+ 
+@@ -751,7 +811,7 @@
+ 
+     /* skip broken unit */
+     st->clip_block_pos += len;
+-    st->clip_pos += len;
++    _skip_clip_bytes(st, len);
+ 
+     _queue_event(bd, BD_EVENT_READ_ERROR, 0);
+ 
+@@ -786,8 +846,14 @@
+                 if ((error = _validate_unit(bd, st, buf)) <= 0) {
+                     /* skip broken unit */
+                     BD_DEBUG(DBG_BLURAY | DBG_CRIT, "Skipping broken unit at %" PRId64 "\n", st->clip_block_pos - len);
+-                    st->clip_pos += len;
++                    _skip_clip_bytes(st, len);
+                     return error;
++                }
++
++                /* Exclude pre-target BL/audio/graphics before they can
++                 * change the presentation-time filter's per-PID state. */
++                if (BD_UNLIKELY(st->el_prefix)) {
++                    _filter_el_prefix(st, buf);
+                 }
+ 
+                 if (st->m2ts_filter) {
+@@ -819,7 +885,7 @@
+          * Next clip won't be selected until all packets of this clip have been read.
+          */
+         st->clip_block_pos += len;
+-        st->clip_pos += len;
++        _skip_clip_bytes(st, len);
+ 
+         if (!st->eof_hit) {
+             BD_DEBUG(DBG_STREAM | DBG_CRIT, "Read past EOF !\n");
+@@ -920,7 +986,7 @@
+     }
+ 
+     st->clip_pos = (uint64_t)clip_pkt * 192;
+-    st->clip_block_pos = (st->clip_pos / 6144) * 6144;
++    _init_el_recover(st, clip_pkt);
+ 
+     if (file_seek(st->fp, st->clip_block_pos, SEEK_SET) < 0) {
+         BD_DEBUG(DBG_BLURAY | DBG_CRIT, "Unable to seek clip %s!\n", st->clip->name);
+@@ -2154,7 +2220,7 @@
+                         _update_textst_timer(bd);
+                     }
+ 
+-                    st->int_buf_off = st->clip_pos % 6144;
++                    st->int_buf_off = (st->clip_pos - st->el_prefix) % 6144;
+ 
+                 } else if (r == 0) {
+                     /* recoverable error (EOF, broken block) */
+@@ -2169,7 +2235,7 @@
+                     st->seek_flag = 0;
+ 
+                     /* rewind if previous packets contain PAT/PMT/PCR */
+-                    while (st->int_buf_off >= 192 && TS_PID(bd->int_buf + st->int_buf_off - 192) <= HDMV_PID_PCR) {
++                    while (!st->el_prefix && st->int_buf_off >= 192 && TS_PID(bd->int_buf + st->int_buf_off - 192) <= HDMV_PID_PCR) {
+                         st->clip_pos -= 192;
+                         st->int_buf_off -= 192;
+                         bd->s_pos -= 192;
+@@ -2179,6 +2245,21 @@
+             }
+             if (size > (unsigned int)6144 - st->int_buf_off) {
+                 size = 6144 - st->int_buf_off;
++            }
++
++            /* Recovery is decoder preroll. Do not advance title time or
++             * byte position, including when a read splits a source packet. */
++            if (BD_UNLIKELY(st->el_prefix)) {
++                if (size > st->el_prefix) {
++                    size = st->el_prefix;
++                }
++                memcpy(buf, bd->int_buf + st->int_buf_off, size);
++                buf += size;
++                len -= size;
++                out_len += size;
++                st->int_buf_off += size;
++                st->el_prefix -= size;
++                continue;
+             }
+ 
+             /* cut read at clip end packet */
+--- a/src/libbluray/decoders/m2ts_filter.c
++++ b/src/libbluray/decoders/m2ts_filter.c
+@@ -56,7 +56,8 @@
+ 
+ M2TS_FILTER *m2ts_filter_init(int64_t in_pts, int64_t out_pts,
+                               unsigned num_video, unsigned num_audio,
+-                              unsigned num_ig, unsigned num_pg)
++                              unsigned num_ig, unsigned num_pg,
++                              uint16_t el_pid)
+ {
+     M2TS_FILTER *p = calloc(1, sizeof(*p));
+ 
+@@ -66,8 +67,8 @@
+ 
+         p->in_pts   = in_pts;
+         p->out_pts  = out_pts;
+-        p->wipe_pid = calloc(num_audio + num_video + num_ig + num_pg + 1, sizeof(uint16_t));
+-        p->pass_pid = calloc(num_audio + num_video + num_ig + num_pg + 1, sizeof(uint16_t));
++        p->wipe_pid = calloc(num_audio + num_video + num_ig + num_pg + 2, sizeof(uint16_t));
++        p->pass_pid = calloc(num_audio + num_video + num_ig + num_pg + 2, sizeof(uint16_t));
+         if (!p->pass_pid || !p->wipe_pid) {
+             m2ts_filter_close(&p);
+             return NULL;
+@@ -77,6 +78,12 @@
+ 
+         for (ii = 0, npid = 0; ii < num_video; ii++) {
+             pid[npid++] = HDMV_PID_VIDEO + ii;
++        }
++        /* The in-mux DV enhancement PID can be absent from the STN.
++         * Apply the same in/out window as for base video and preserve
++         * PID order for _pid_in_list(). */
++        if (el_pid >= HDMV_PID_VIDEO + num_video && el_pid < HDMV_PID_AUDIO_FIRST) {
++            pid[npid++] = el_pid;
+         }
+         for (ii = 0; ii < num_audio; ii++) {
+             pid[npid++] = HDMV_PID_AUDIO_FIRST + ii;
+--- a/src/libbluray/decoders/m2ts_filter.h
++++ b/src/libbluray/decoders/m2ts_filter.h
+@@ -31,9 +31,12 @@
+ 
+ typedef struct m2ts_filter_s M2TS_FILTER;
+ 
++/* el_pid: an in-mux Dolby Vision enhancement-layer video PID to gate with the
++ * base layer (0 = none) */
+ BD_PRIVATE M2TS_FILTER *m2ts_filter_init(int64_t in_pts, int64_t out_pts,
+                                          unsigned num_video, unsigned num_audio,
+-                                         unsigned num_ig, unsigned num_pg);
++                                         unsigned num_ig, unsigned num_pg,
++                                         uint16_t el_pid);
+ BD_PRIVATE void         m2ts_filter_close(M2TS_FILTER **);
+ 
+ /*

@@ -4,6 +4,10 @@
 # Copyright (C) 2009-2016 Stephan Raue (stephan@openelec.tv)
 # Copyright (C) 2016-present Team LibreELEC (https://libreelec.tv)
 
+# Package extraction and the initramfs inherit this process's file creation
+# mask. A private caller umask would prevent non-root services from starting.
+umask 022
+
 unset _CACHE_PACKAGE_LOCAL_DEVICE _CACHE_PACKAGE_LOCAL _CACHE_PACKAGE_GLOBAL _DEBUG_DEPENDS_LIST _DEBUG_PACKAGE_LIST
 
 . config/options ""
@@ -94,14 +98,15 @@ ORIGIN_URL="$(git remote -v | awk '$1 == "origin" { print $2 }' | head -1 | sed 
 if [ "${OFFICIAL}" = "yes" ]; then
   LIBREELEC_BUILD="official"
 else
+  P3I_STAGE="p3i_T5a_dev"
   if [ ${NON_PERIODIC} ]; then
-    OS_STAGE="p3i_T5"
+    OS_STAGE="${P3I_STAGE}"
     BUILD_NUM="_$(date +%Y%m%d%H%M%S)"
   fi
   if [ -n "${BUILDER_NAME}" ]; then
     LIBREELEC_BUILD="${BUILDER_NAME}"
   else
-    LIBREELEC_BUILD="p3i_T5"
+    LIBREELEC_BUILD="${P3I_STAGE}"
   fi
 fi
 
@@ -233,6 +238,9 @@ if [ -n "${DEVICE}" -a -d "${PROJECT_DIR}/${PROJECT}/devices/${DEVICE}/filesyste
   done
 fi
 
+# Both glibc and nss-mdns provide nsswitch.conf. Keep local hosts authoritative.
+sed -i '/^hosts:/s/\<files\>/files plexdirect [NOTFOUND=return TRYAGAIN=return]/' "${INSTALL}/etc/nsswitch.conf"
+
 # Replace placeholders with values in install script to eMMC
 if [ -f ${INSTALL}/usr/bin/install2emmc ]; then
   sed -e "s%@SYSTEM_SIZE@%${SYSTEM_SIZE}%g" \
@@ -259,9 +267,36 @@ ln -sT /run/kernel-overlays/modules ${INSTALL}/usr/lib/modules
 # Symlink overlayed firmware to /usr/lib/firmware
 ln -sT /run/kernel-overlays/firmware ${INSTALL}/usr/lib/firmware
 
+# Check the assembled root, including Python extensions and private runtimes.
+if [ "${PROJECT}" = "Amlogic-ce" ] && [ "${DEVICE}" = "Amlogic-ng" ]; then
+  python3 "${SCRIPTS}/check-image-libs.py" --readelf "${TARGET_PREFIX}readelf" "${BUILD}/image/system"
+fi
+
 # Make target dir
 mkdir -p ${TARGET_IMG}
 rm -rf ${TARGET_IMG}/${IMAGE_NAME}.kernel
+
+# The image is owned by root, but dbus.service runs as dbus. A build-user
+# access test (-x) would also pass for a root-only executable in the image.
+check_image_access() {
+  local mode path="${INSTALL}$1"
+  [ ! -L "$path" ] && test "$2" "$path" || die "Missing or unexpected image path: $1"
+  mode=$(stat -c %a -- "$path") || die "Cannot stat image path: $1"
+  (( (8#$mode & $3) == $3 )) || die "Image path $1 has mode $mode, inaccessible to non-root services"
+}
+
+for directory in / /etc /usr /usr/bin /usr/lib /usr/share; do
+  check_image_access "$directory" -d 1
+done
+if [ "${PROJECT}" = "Amlogic-ce" ] && [ "${DEVICE}" = "Amlogic-ng" ]; then
+  for directory in /etc/dbus-1 /usr/share/dbus-1; do
+    check_image_access "$directory" -d 1
+    check_image_access "$directory/system.d" -d 5
+    check_image_access "$directory/system.conf" -f 4
+  done
+  check_image_access /usr/share/dbus-1/system-services -d 5
+  check_image_access /usr/bin/dbus-daemon -f 5
+fi
 
 # Copy kernel to target dir
 cp -PR $(get_install_dir linux)/.image/${KERNEL_TARGET} ${TARGET_IMG}/${IMAGE_NAME}.kernel

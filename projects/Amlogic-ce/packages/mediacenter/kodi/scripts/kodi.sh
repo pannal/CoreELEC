@@ -12,6 +12,37 @@
 #  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
 #  GNU General Public License for more details.
 
+# systemd keeps the same job ID when a restart turns into a start.
+# Match that job across the two invocations. A plain stop, a cancelled
+# restart or a failed query must not suppress a future CEC wake.
+cec_job() {
+  jobs=$(SYSTEMD_BUS_TIMEOUT=2s SYSTEMD_COLORS=0 systemctl --no-pager --no-legend --full list-jobs kodi.service) || return 1
+  echo "$jobs" | awk -v type="$1" '$2 == "kodi.service" && $3 == type && $1 ~ /^[0-9]+$/ { print $1 }'
+}
+
+marker=/run/kodi-cec-restart
+case "$1" in
+  --service-stop)
+    rm -f "$marker"
+    # Kodi may already have exited with its own power action.
+    case "$2" in "") exit 0 ;; *[!0-9]*|0|1) exit 1 ;; esac
+    if [ -n "$INVOCATION_ID" ] && job=$(cec_job restart) && [ -n "$job" ]; then
+      echo "stop $INVOCATION_ID $job" >"$marker"
+    fi
+    exec /bin/kill -TERM "$2"
+    ;;
+  --service-start)
+    [ -f "$marker" ] || exit 0
+    read -r phase previous job <"$marker"
+    rm -f "$marker"
+    if [ "$phase" = stop ] && [ -n "$job" ] && [ -n "$INVOCATION_ID" ] &&
+       [ "$previous" != "$INVOCATION_ID" ] && [ "$job" = "$(cec_job start)" ]; then
+      echo "start $INVOCATION_ID $job" >"$marker"
+    fi
+    exit 0
+    ;;
+esac
+
 . /etc/profile
 
 # Keep native libbluray and Java classes paired across JRE addon updates.

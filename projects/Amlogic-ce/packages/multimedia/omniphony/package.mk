@@ -2,8 +2,8 @@
 # Copyright (C) 2026-present Team CoreELEC (https://coreelec.org)
 
 PKG_NAME="omniphony"
-PKG_VERSION="c155c5e6914a7e4a99e27d37930891b8ab250c76"
-PKG_SHA256="6c327080a14ec7f6b6dd9b73dca908e6a6c02eb3c7201760d7ef9a5e21dcc93b"
+PKG_VERSION="50b142c0d6484734261343f6394bf886370b6aca"
+PKG_SHA256="a208d8305988927c0047410981d6d55a7ce865addee9a604823d89be87cd9ac8"
 PKG_LICENSE="GPL-3.0-or-later"
 PKG_SITE="https://github.com/mgth/Omniphony"
 # The fork rather than PKG_SITE. It follows the current upstream interfaces and
@@ -57,11 +57,16 @@ PKG_SITE="https://github.com/mgth/Omniphony"
 #     takes it, and the codec's own config otherwise.
 #   - render.binaural.hrtf_grid_cache keeps the finished HRIR grids of a SOFA
 #     set in files the host names, one per stream rate: the codec names
-#     hrtf{khz}.grid beside the staged HRTF set, with diffuse-field
+#     <name>-{khz}.grid beside the staged HRTF set, with diffuse-field
 #     equalisation, so a custom HRTF plays from the start rather than after
 #     seconds of the embedded set. Kodi has the 48 kHz one built when the set
 #     is chosen (the helper's --prepare-hrtf); another rate's is built by its
-#     first stream. Another engine build rebuilds them.
+#     first stream. A change of grid format rebuilds them once.
+#   - On headphones every channel but the LFE waits for the LFE, which its
+#     120 Hz low-pass plays 4 ms late: bass that a film has in the LFE and in
+#     other channels adds up again rather than partly cancelling. The wait is
+#     in the latency= the helper passes on, which Kodi takes off its
+#     timestamps.
 #
 # ABI 8 supplies the upstream height-tier labels, ABI 9 the NUL-terminated
 # orender_source_label query, ABI 10 the decode thread (orender_set_option's
