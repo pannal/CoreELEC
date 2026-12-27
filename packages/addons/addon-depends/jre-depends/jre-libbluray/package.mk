@@ -8,6 +8,8 @@ PKG_DEPENDS_TARGET+=" apache-ant:host"
 PKG_LONGDESC="libbluray jar for BD-J menus"
 PKG_URL=""
 PKG_DEPENDS_UNPACK+=" jdk-${MACHINE_HARDWARE_NAME}-zulu libbluray"
+# Include the Ant recipe in the JAR stamp without unpacking the host tool here.
+PKG_NEED_UNPACK+=" $(get_pkg_directory apache-ant)"
 PKG_PATCH_DIRS+=" $(get_pkg_directory libbluray)/patches"
 PKG_BUILD_FLAGS="-sysroot"
 
