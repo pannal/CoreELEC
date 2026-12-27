@@ -1,0 +1,21 @@
+Subject: [PATCH] bdj: enumerate the actual streams of each play item
+
+Use the matching TIClip arrays for audio, graphics and secondary streams.
+
+--- a/src/libbluray/bdj/java/org/bluray/ti/PlayItemImpl.java
++++ b/src/libbluray/bdj/java/org/bluray/ti/PlayItemImpl.java
+@@ -68,9 +68,9 @@
+     public ServiceComponent[] getComponents() {
+         StreamInfo[] video = clip.getVideoStreams();
+-        StreamInfo[] audio = clip.getVideoStreams();
+-        StreamInfo[] pg = clip.getVideoStreams();
+-        StreamInfo[] ig = clip.getVideoStreams();
+-        StreamInfo[] secVideo = clip.getVideoStreams();
+-        StreamInfo[] secAudio = clip.getVideoStreams();
++        StreamInfo[] audio = clip.getAudioStreams();
++        StreamInfo[] pg = clip.getPgStreams();
++        StreamInfo[] ig = clip.getIgStreams();
++        StreamInfo[] secVideo = clip.getSecVideoStreams();
++        StreamInfo[] secAudio = clip.getSecAudioStreams();
+
+         int count = video.length + audio.length + pg.length + ig.length + secVideo.length + secAudio.length;
