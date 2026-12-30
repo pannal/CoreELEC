@@ -1,0 +1,47 @@
+Subject: [PATCH] AdaptiveStream: stop at once between two download attempts
+
+The worker slept between the attempts of a failed segment download, so
+StopWorker waited for the end of the sleep. Wait on the reader condition
+instead, which StopWorker signals.
+
+diff --git a/inputstream.adaptive/changelog.txt b/inputstream.adaptive/changelog.txt
+index 2910a6e..067bbc6 100644
+--- a/inputstream.adaptive/changelog.txt
++++ b/inputstream.adaptive/changelog.txt
+@@ -1,3 +1,6 @@
++v21.5.26-p3i.4
++- Stop at once when playback closes between two attempts of a failed segment download
++
+ v21.5.26-p3i.3
+ - Fix a second display mode switch at the start of DASH streams whose manifest rounds the frame rate, e.g. 30 for 29.97
+ 
+diff --git a/src/common/AdaptiveStream.cpp b/src/common/AdaptiveStream.cpp
+index df71dae..a465ed9 100644
+--- a/src/common/AdaptiveStream.cpp
++++ b/src/common/AdaptiveStream.cpp
+@@ -326,6 +326,8 @@ bool AdaptiveStream::StopWorker(STATE state)
+   // wait until last reading operation stopped
+   // make sure download section in worker thread is done.
+   std::unique_lock<std::mutex> lckrw(thread_data_->mutex_rw_);
++  // The worker can wait between two download attempts
++  thread_data_->signal_rw_.notify_all();
+   while (worker_processing_)
+   {
+     // While we are waiting the state of worker may be changed
+@@ -423,9 +425,13 @@ void AdaptiveStream::worker()
+         if (isSegmentDownloaded || downloadAttempts == maxAttempts || state_ == STOPPED)
+           break;
+ 
+-        //! @todo: forcing thread sleep block the thread also while the state_ / thread_stop_ change values
+-        //! we have to interrupt the sleep when it happens
+-        std::this_thread::sleep_for(msSleep);
++        // StopWorker signals the change of the state, so a stop does not wait for the next attempt
++        {
++          std::unique_lock<std::mutex> lckrw(thread_data_->mutex_rw_);
++          if (thread_data_->signal_rw_.wait_for(lckrw, msSleep,
++                                                [this] { return state_ == STOPPED; }))
++            break;
++        }
+         downloadAttempts++;
+         LOG::Log(LOGWARNING, "[AS-%u] Segment download failed, attempt %zu...", clsId, downloadAttempts);
+       }
