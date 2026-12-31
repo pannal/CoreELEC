@@ -1,0 +1,137 @@
+Subject: [PATCH] DASH: use the real rate when the manifest rounds the frame rate
+
+YouTube reports 30 or 60 fps for streams that run at 29.97 or 59.94 fps.
+Kodi then sets the display to 30 Hz and switches again a few seconds
+later, when the player measures the real rate.
+
+The stream header has the exact rate: the H.264 VUI timing info, which
+bento4 ignores when the frame rate is not flagged as fixed, and the WebM
+DefaultDuration. Use the 1000/1001 rate when the header confirms that the
+manifest rounds the rate. Other rates do not change.
+
+diff --git a/inputstream.adaptive/changelog.txt b/inputstream.adaptive/changelog.txt
+index 9ef43bf..2910a6e 100644
+--- a/inputstream.adaptive/changelog.txt
++++ b/inputstream.adaptive/changelog.txt
+@@ -1,3 +1,6 @@
++v21.5.26-p3i.3
++- Fix a second display mode switch at the start of DASH streams whose manifest rounds the frame rate, e.g. 30 for 29.97
++
+ v21.5.26-p3i.2
+ - Fix startup for ClearKey DASH streams that provide the key ID only in the selected MP4 track.
+ 
+diff --git a/src/codechandler/AVCCodecHandler.cpp b/src/codechandler/AVCCodecHandler.cpp
+index 7f7ef73..686d4e0 100644
+--- a/src/codechandler/AVCCodecHandler.cpp
++++ b/src/codechandler/AVCCodecHandler.cpp
+@@ -220,6 +220,13 @@ bool AVCCodecHandler::GetInformation(kodi::addon::InputstreamInfo& info)
+             float aspect = info.GetAspect();
+             bool haveInfo = sps.GetInfo(width, height);
+             haveInfo = sps.GetVUIInfo(fps_ticks, fps_scale, aspect) || haveInfo;
++            // GetVUIInfo ignores the timing info when the frame rate is not flagged as fixed
++            if (sps.timing_info_present_flag)
++            {
++              haveInfo = CorrectRoundedFrameRate(fps_ticks, fps_scale,
++                                                 sps.time_scale / 2.0 / sps.num_units_in_tick) ||
++                         haveInfo;
++            }
+             if (haveInfo)
+             {
+               info.SetWidth(width);
+diff --git a/src/demuxers/WebmReader.cpp b/src/demuxers/WebmReader.cpp
+index a456499..0c6f0b9 100644
+--- a/src/demuxers/WebmReader.cpp
++++ b/src/demuxers/WebmReader.cpp
+@@ -150,6 +150,15 @@ bool WebmReader::GetInformation(kodi::addon::InputstreamInfo& info)
+       info.SetWidth(m_width), ret = true;
+     if (m_height && m_height != info.GetHeight())
+       info.SetHeight(m_height), ret = true;
++
++    unsigned int fpsRate = info.GetFpsRate();
++    unsigned int fpsScale = info.GetFpsScale();
++    if (m_frameDuration && CorrectRoundedFrameRate(fpsRate, fpsScale, 1e9 / m_frameDuration))
++    {
++      info.SetFpsRate(fpsRate);
++      info.SetFpsScale(fpsScale);
++      ret = true;
++    }
+ #if INPUTSTREAM_VERSION_LEVEL > 0
+     if (info.GetColorSpace() != m_colorSpace)
+       info.SetColorSpace(m_colorSpace), ret = true;
+@@ -312,6 +321,8 @@ webm::Status WebmReader::OnTrackEntry(const webm::ElementMetadata& metadata, con
+ 
+     m_width = static_cast<uint32_t>(video.pixel_width.is_present() ? video.pixel_width.value() : 0);
+     m_height = static_cast<uint32_t>(video.pixel_height.is_present() ? video.pixel_height.value() : 0);
++    m_frameDuration =
++        track_entry.default_duration.is_present() ? track_entry.default_duration.value() : 0;
+ 
+     if (track_entry.codec_private.is_present())
+     {
+diff --git a/src/demuxers/WebmReader.h b/src/demuxers/WebmReader.h
+index 97c35bf..f73ea9c 100644
+--- a/src/demuxers/WebmReader.h
++++ b/src/demuxers/WebmReader.h
+@@ -93,6 +93,7 @@ private:
+   //Video section
+   uint32_t m_width = 0;
+   uint32_t m_height = 0;
++  uint64_t m_frameDuration = 0; // In nanoseconds
+   std::string m_codecId;
+   STREAMCODEC_PROFILE m_codecProfile = CodecProfileUnknown;
+   bool m_metadataChanged = true;
+diff --git a/src/utils/Utils.cpp b/src/utils/Utils.cpp
+index e0012ac..97fe19e 100644
+--- a/src/utils/Utils.cpp
++++ b/src/utils/Utils.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include <algorithm> // any_of
+ #include <chrono>
++#include <cmath>
+ #include <cstring>
+ #include <stdio.h>
+ 
+@@ -213,6 +214,23 @@ std::vector<uint8_t> UTILS::AvcToAnnexb(const std::vector<uint8_t>& avc)
+   return {buffer.begin(), buffer.begin() + buffer_size};
+ }
+ 
++bool UTILS::CorrectRoundedFrameRate(unsigned int& fpsRate,
++                                    unsigned int& fpsScale,
++                                    double streamFps)
++{
++  if (fpsRate == 0 || fpsScale == 0 || fpsRate % fpsScale != 0)
++    return false;
++
++  const unsigned int fps = fpsRate / fpsScale;
++  // The two rates differ by 0.1%, headers can round theirs (e.g. 29.97)
++  if (std::abs(streamFps * 1001 / 1000 / fps - 1) > 0.0002)
++    return false;
++
++  fpsRate = fps * 1000;
++  fpsScale = 1001;
++  return true;
++}
++
+ void UTILS::ParseHeaderString(std::map<std::string, std::string>& headerMap,
+                               const std::string& header)
+ {
+diff --git a/src/utils/Utils.h b/src/utils/Utils.h
+index 38526d4..bf4bcd2 100644
+--- a/src/utils/Utils.h
++++ b/src/utils/Utils.h
+@@ -26,6 +26,15 @@ std::vector<uint8_t> AnnexbToHvcc(const char* b16Data);
+ std::vector<uint8_t> AnnexbToAvc(const char* b16Data);
+ std::vector<uint8_t> AvcToAnnexb(const std::vector<uint8_t>& avc);
+ 
++/*!
++ * \brief Correct a frame rate that the manifest rounds up from its 1000/1001 rate, e.g. 30 for 29.97.
++ * \param fpsRate[IN][OUT] The frame rate of the manifest
++ * \param fpsScale[IN][OUT] The frame rate scale of the manifest
++ * \param streamFps The frame rate that the stream header declares
++ * \return True if the frame rate has been changed, otherwise false
++ */
++bool CorrectRoundedFrameRate(unsigned int& fpsRate, unsigned int& fpsScale, double streamFps);
++
+ void ParseHeaderString(std::map<std::string, std::string>& headerMap, const std::string& header);
+ 
+ /*!
