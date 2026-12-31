@@ -1,0 +1,952 @@
+diff -ruN baseline-source/backend/fbdev.c source/backend/fbdev.c
+--- baseline-source/backend/fbdev.c	2026-12-11 17:34:18.355183554 -0800
++++ source/backend/fbdev.c	2026-12-11 17:34:37.763053924 -0800
+@@ -2,6 +2,9 @@
+ // FBDEV backend implementation
+ 
+ #include "fbdev.h"
++#include "capture_backoff.h"
++
++#include <pthread.h>
+ 
+ static int fbFd = -1;
+ static size_t fbSize = 0;
+@@ -9,6 +12,9 @@
+ static struct fb_var_screeninfo varInfo;
+ static unsigned long fbStart;
+ 
++static void waitPrefetch(int discard);
++static void resetPrefetchBackoff(void);
++
+ static int sameLayout(const struct fb_var_screeninfo *a, const struct fb_var_screeninfo *b) {
+ 	return a->xres == b->xres && a->yres == b->yres &&
+ 	       a->xres_virtual == b->xres_virtual && a->yres_virtual == b->yres_virtual &&
+@@ -41,6 +47,7 @@
+ 		return -1;
+ 
+ 	if (fbBufferMap == MAP_FAILED || fbSize != size || fbStart != fix.smem_start) {
++		waitPrefetch(1);
+ 		void *mapping = mmap(NULL, (size_t)size, PROT_READ, MAP_SHARED, fbFd, 0);
+ 		if (mapping == MAP_FAILED)
+ 			return -1;
+@@ -80,6 +87,7 @@
+ }
+ 
+ void fbdev_closeFrameBuffer(void) {
++	waitPrefetch(1);
+ 	if (fbBufferMap != MAP_FAILED)
+ 		munmap(fbBufferMap, fbSize);
+ 	if (fbFd != -1)
+@@ -115,8 +123,227 @@
+ 	return (uint32_t *)fbBufferMap + varInfo.xoffset;
+ }
+ 
++// Kodi's Mali fbdev EGL surface is double-buffered by panning: the GPU renders
++// into the page that is not displayed, so the visible page is stable only
++// until the next pan, after which Kodi starts re-rendering it. Pans are
++// vsync-locked, so a second pan (A->B->A, restoring the same offset) cannot
++// follow the first by less than one refresh period.
++//
++// Worker threads copy row chunks (uncached framebuffer reads are bandwidth-
++// limited per core) while the calling thread polls the pan offset. A copy is
++// accepted only if every poll from before the first read to after the last
++// one saw the same layout and offset, and consecutive polls were less than
++// three quarters of a refresh period apart, so no pan pair can hide between
++// them. A raced copy stops within one poll, so the caller's immediate retry
++// starts right after the flip and has a whole refresh period.
++#define COPY_THREADS 4
++#define COPY_CHUNK_ROWS 16
++#define COPY_POLL_US 250
++// Assumed when the display mode cannot be parsed: 120 Hz.
++#define COPY_FALLBACK_HZ 120.0
++
++struct copyJob {
++	const struct fb_var_screeninfo *before;
++	uint32_t *pixels;
++	const unsigned char *base;
++	size_t rowBytes;
++	size_t stride;
++	int nextRow;
++	int done;
++	int stop;
++};
++
++static uint64_t copyClockUs(void) {
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	return (uint64_t)now.tv_sec * 1000000ULL + now.tv_nsec / 1000ULL;
++}
++
++// The framebuffer mapping is uncached, so throughput depends on how many bytes
++// each load moves: on the S922X 128-byte VLDM bursts read it about twice as
++// fast as glibc memcpy.
++static void copyRow(uint32_t *dst, const unsigned char *src, size_t bytes) {
++#if defined(__arm__) && defined(__ARM_NEON)
++	unsigned char *out = (unsigned char *)dst;
++	const unsigned char *end = src + (bytes & ~(size_t)127);
++	while (src < end)
++		__asm__ volatile("vldmia %0!, {d0-d15}\n\tvstmia %1!, {d0-d15}"
++			: "+r"(src), "+r"(out) : : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7",
++			  "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15", "memory");
++	memcpy(out, src, bytes & 127);
++#else
++	memcpy(dst, src, bytes);
++#endif
++}
++
++static void *copyWorker(void *arg) {
++	struct copyJob *job = arg;
++	const struct fb_var_screeninfo *before = job->before;
++	while (!__atomic_load_n(&job->stop, __ATOMIC_RELAXED)) {
++		const int first = __atomic_fetch_add(&job->nextRow, COPY_CHUNK_ROWS, __ATOMIC_RELAXED);
++		if (first >= (int)before->yres)
++			break;
++		const int end = first + COPY_CHUNK_ROWS;
++		const int last = end < (int)before->yres ? end : (int)before->yres;
++		for (int y = first; y < last; y++)
++			copyRow(job->pixels + (size_t)y * before->xres,
++				job->base + ((size_t)y + before->yoffset) * job->stride, job->rowBytes);
++	}
++	// Order the reads before the completion the poller acts on.
++	__atomic_add_fetch(&job->done, 1, __ATOMIC_SEQ_CST);
++	return NULL;
++}
++
++// Written by whichever thread copies (never two at once), read by the main
++// thread for statistics.
++static struct {
++	unsigned long timing;
++	long maxGapUs;
++	long boundUs;
++} copyStats = { 0, 0, 0 };
++
++#ifndef DISPLAY_MODE_PATH
++#define DISPLAY_MODE_PATH "/sys/class/display/mode"
++#endif
++
++// The poll gap must stay below one refresh period of the current mode, e.g.
++// "1080p60hz", "2160p23.976hz" or "1080i50hz". Read before and after every
++// copy: a refresh-rate change during the copy shortens the period, so the
++// copy must satisfy the shorter of the two bounds.
++static long pollBoundUs(void) {
++	double hz = 0;
++	char mode[32] = "";
++	FILE *file = fopen(DISPLAY_MODE_PATH, "r");
++	if (file) {
++		if (fgets(mode, sizeof(mode), file)) {
++			char *scan = mode + strspn(mode, "0123456789");
++			char *end;
++			if (scan != mode && (*scan == 'p' || *scan == 'i')) {
++				hz = strtod(scan + 1, &end);
++				if (end == scan + 1 || strncmp(end, "hz", 2))
++					hz = 0;
++			}
++		}
++		fclose(file);
++	}
++	if (hz < 20 || hz > COPY_FALLBACK_HZ)
++		hz = COPY_FALLBACK_HZ;
++	const long bound = (long)(750000.0 / hz);
++	__atomic_store_n(&copyStats.boundUs, bound, __ATOMIC_RELAXED);
++	return bound;
++}
++
++// Returns 0 for a copy no pan can have raced, 1 if a pan, layout change or a
++// polling delay raced it, -1 on error. A raced copy is never completed: the
++// caller keeps its last verified frame and retries.
++static int guardedCopy(const struct fb_var_screeninfo *before, uint64_t beforeUs, long bound,
++		const void *map, size_t stride, uint32_t *pixels) {
++	struct copyJob job = {
++		.before = before,
++		.pixels = pixels,
++		.base = (const unsigned char *)map + before->xoffset * sizeof(*pixels),
++		.rowBytes = before->xres * sizeof(*pixels),
++		.stride = stride,
++	};
++	const int threads = (size_t)before->xres * before->yres * sizeof(*pixels) >= (4u << 20) ?
++		COPY_THREADS : 1;
++	pthread_t workers[COPY_THREADS];
++	int started = 0;
++	for (; started < threads; started++) {
++		if (pthread_create(&workers[started], NULL, copyWorker, &job))
++			break;
++	}
++	if (!started) {
++		copyWorker(&job);
++		job.done = 0;
++	}
++	uint64_t lastPollUs = beforeUs;
++	long maxGap = 0;
++	int raced = 0, failed = 0;
++	for (;;) {
++		const int complete = __atomic_load_n(&job.done, __ATOMIC_SEQ_CST) >= started;
++		const uint64_t pollUs = copyClockUs();
++		struct fb_var_screeninfo check;
++		if (ioctl(fbFd, FBIOGET_VSCREENINFO, &check) < 0) {
++			failed = 1;
++			break;
++		}
++		// The poll observed the offset somewhere between the previous poll's
++		// start and the end of this one.
++		const long gap = (long)(copyClockUs() - lastPollUs);
++		lastPollUs = pollUs;
++		if (gap > maxGap)
++			maxGap = gap;
++		if (!sameLayout(before, &check) ||
++		    before->xoffset != check.xoffset || before->yoffset != check.yoffset ||
++		    memcmp(&before->transp, &check.transp, sizeof(before->transp))) {
++			raced = 1;
++		} else if (gap >= bound) {
++			raced = 2;
++		}
++		if (complete || raced)
++			break;
++		usleep(COPY_POLL_US);
++	}
++	__atomic_store_n(&job.stop, 1, __ATOMIC_RELAXED);
++	for (int i = 0; i < started; i++)
++		pthread_join(workers[i], NULL);
++	if (failed) {
++		LOG(" Cannot validate FBDEV capture.\n");
++		return -1;
++	}
++	if (!raced && maxGap >= pollBoundUs())
++		raced = 2;
++	if (raced == 2)
++		__atomic_store_n(&copyStats.timing,
++			__atomic_load_n(&copyStats.timing, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
++	if (raced)
++		return 1;
++	if (maxGap > __atomic_load_n(&copyStats.maxGapUs, __ATOMIC_RELAXED))
++		__atomic_store_n(&copyStats.maxGapUs, maxGap, __ATOMIC_RELAXED);
++	return 0;
++}
++
++unsigned long fbdev_timingRaces(void) {
++	return __atomic_load_n(&copyStats.timing, __ATOMIC_RELAXED);
++}
++
++long fbdev_maxPollGapUs(void) {
++	return __atomic_load_n(&copyStats.maxGapUs, __ATOMIC_RELAXED);
++}
++
++long fbdev_pollBoundUs(void) {
++	return __atomic_load_n(&copyStats.boundUs, __ATOMIC_RELAXED);
++}
++
++int fbdev_copyVisible(uint32_t *pixels) {
++	// A synchronous capture is newer than any prefetched frame.
++	waitPrefetch(1);
++	struct fb_var_screeninfo before;
++	const long bound = pollBoundUs();
++	const uint64_t beforeUs = copyClockUs();
++	if (ioctl(fbFd, FBIOGET_VSCREENINFO, &before) < 0) {
++		LOG(" Cannot read FBDEV layout: %s.\n", strerror(errno));
++		return -1;
++	}
++	if (!sameLayout(&varInfo, &before) || before.xoffset != varInfo.xoffset ||
++	    ((uint64_t)before.yoffset + before.yres) * screenInfo.stride > fbSize)
++		return 1;
++	int result = guardedCopy(&before, beforeUs, bound, fbBufferMap, screenInfo.stride, pixels);
++	if (!result) {
++		varInfo.yoffset = before.yoffset;
++		screenInfo.start = before.yoffset;
++		// A clean direct copy shows Kodi is no longer flipping mid-copy.
++		resetPrefetchBackoff();
++	}
++	return result;
++}
++
+ int fbdev_snapshot(uint32_t *pixels, size_t capacity, struct fb_var_screeninfo *layout) {
+-	struct fb_var_screeninfo before, after;
++	waitPrefetch(1);
++	struct fb_var_screeninfo before;
++	long bound = pollBoundUs();
++	uint64_t beforeUs = copyClockUs();
+ 	if (ioctl(fbFd, FBIOGET_VSCREENINFO, &before) < 0) {
+ 		LOG(" Video composition: cannot read GUI layout: %s.\n", strerror(errno));
+ 		return 1;
+@@ -137,18 +364,216 @@
+ 		LOG(" Video composition requires a supported premultiplied RGBA GUI.\n");
+ 		return -1;
+ 	}
+-	for (size_t y = 0; y < before.yres; y++)
+-		memcpy(pixels + y * before.xres,
+-			(const unsigned char *)fbBufferMap + (y + before.yoffset) * screenInfo.stride +
+-			before.xoffset * sizeof(*pixels), before.xres * sizeof(*pixels));
+-	if (ioctl(fbFd, FBIOGET_VSCREENINFO, &after) < 0) {
+-		LOG(" Video composition: cannot validate GUI snapshot: %s.\n", strerror(errno));
+-		return 1;
++	// A raced copy stops right after the pan, so an immediate retry starts at
++	// the beginning of a refresh period.
++	int result = 1;
++	const struct fb_var_screeninfo layout0 = before;
++	for (int attempt = 0; attempt < 4 && result > 0; attempt++) {
++		if (attempt) {
++			bound = pollBoundUs();
++			beforeUs = copyClockUs();
++		}
++		if (attempt && (ioctl(fbFd, FBIOGET_VSCREENINFO, &before) < 0 || !sameLayout(&varInfo, &before) ||
++		    memcmp(&before.transp, &layout0.transp, sizeof(before.transp)) ||
++		    ((uint64_t)before.xoffset + before.xres) * sizeof(*pixels) > screenInfo.stride ||
++		    ((uint64_t)before.yoffset + before.yres) * screenInfo.stride > fbSize))
++			return 1;
++		result = guardedCopy(&before, beforeUs, bound, fbBufferMap, screenInfo.stride, pixels);
+ 	}
+-	if (!sameLayout(&before, &after) || before.xoffset != after.xoffset ||
+-	    before.yoffset != after.yoffset ||
+-	    memcmp(&before.transp, &after.transp, sizeof(before.transp)))
++	// Validation failures are transient here; the video path only stops for
++	// unsupported formats.
++	if (result)
+ 		return 1;
+ 	*layout = before;
+ 	return 0;
+ }
++
++// Capture-ahead: while a viewer has no update request pending, a helper
++// thread keeps a guarded copy of the visible page no older than the update
++// interval. Copies alternate between two buffers and start when the ready
++// frame is half the interval old, so a request takes a fresh frame at once or
++// waits only for the rest of a copy in progress, keeping the copy and its
++// retries off the critical path. Copies
++// start only from the main thread, so the next one cannot overwrite the frame
++// it took. The helper works from a copy of the layout and mapping taken when
++// it was started; the main thread waits for it before remapping or closing.
++#define PREFETCH_ATTEMPTS 4
++// Stop capturing ahead when the viewer has not taken a frame for this long,
++// e.g. a client that stopped requesting updates after a changed frame.
++#ifndef PREFETCH_UNUSED_US
++#define PREFETCH_UNUSED_US 1000000ULL
++#endif
++
++struct prefetchSlot {
++	struct fb_var_screeninfo var;
++	const void *map;
++	size_t size, stride;
++	uint32_t *pixels;
++	size_t capacity;
++	int result;
++	unsigned int yoffset;
++	uint64_t doneUs, maxAgeUs;
++};
++
++static struct {
++	pthread_mutex_t lock;
++	pthread_cond_t cond;
++	pthread_t thread;
++	int started;
++	int busy;
++	int work;
++	int ready;
++	struct prefetchSlot slot[2];
++	// Failed batches back off like synchronous captures; guarded by lock.
++	struct capture_backoff backoff;
++	// Main thread only.
++	uint64_t lastTakeUs;
++	unsigned long used, stale, failed, races;
++} prefetch = { .lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER, .ready = -1 };
++
++static int prefetchCopy(struct prefetchSlot *slot) {
++	int result = 1;
++	for (int attempt = 0; attempt < PREFETCH_ATTEMPTS && result > 0; attempt++) {
++		struct fb_var_screeninfo before;
++		const long bound = pollBoundUs();
++		const uint64_t beforeUs = copyClockUs();
++		if (ioctl(fbFd, FBIOGET_VSCREENINFO, &before) < 0)
++			return -1;
++		if (!sameLayout(&slot->var, &before) || before.xoffset != slot->var.xoffset ||
++		    ((uint64_t)before.yoffset + before.yres) * slot->stride > slot->size)
++			return 1;
++		result = guardedCopy(&before, beforeUs, bound, slot->map, slot->stride, slot->pixels);
++		if (result > 0)
++			__atomic_add_fetch(&prefetch.races, 1, __ATOMIC_RELAXED);
++		slot->yoffset = before.yoffset;
++	}
++	return result;
++}
++
++static void *prefetchThread(void *arg) {
++	pthread_mutex_lock(&prefetch.lock);
++	for (;;) {
++		while (!prefetch.busy)
++			pthread_cond_wait(&prefetch.cond, &prefetch.lock);
++		struct prefetchSlot *slot = &prefetch.slot[prefetch.work];
++		pthread_mutex_unlock(&prefetch.lock);
++		const int result = prefetchCopy(slot);
++		pthread_mutex_lock(&prefetch.lock);
++		slot->result = result;
++		slot->doneUs = copyClockUs();
++		if (result)
++			capture_backoff_skip(&prefetch.backoff, slot->doneUs);
++		else
++			capture_backoff_reset(&prefetch.backoff);
++		prefetch.ready = prefetch.work;
++		prefetch.busy = 0;
++		pthread_cond_broadcast(&prefetch.cond);
++	}
++	return NULL;
++}
++
++static void resetPrefetchBackoff(void) {
++	pthread_mutex_lock(&prefetch.lock);
++	capture_backoff_reset(&prefetch.backoff);
++	pthread_mutex_unlock(&prefetch.lock);
++}
++
++static void waitPrefetch(int discard) {
++	if (!prefetch.started)
++		return;
++	pthread_mutex_lock(&prefetch.lock);
++	while (prefetch.busy)
++		pthread_cond_wait(&prefetch.cond, &prefetch.lock);
++	if (discard)
++		prefetch.ready = -1;
++	pthread_mutex_unlock(&prefetch.lock);
++}
++
++static int prefetchFresh(int ready, uint64_t now, int divisor) {
++	return ready >= 0 && now - prefetch.slot[ready].doneUs <= prefetch.slot[ready].maxAgeUs / divisor;
++}
++
++void fbdev_prefetch(uint64_t maxAgeUs) {
++	if (fbBufferMap == MAP_FAILED)
++		return;
++	const uint64_t now = copyClockUs();
++	if (now - prefetch.lastTakeUs > PREFETCH_UNUSED_US)
++		return;
++	int ready = -1;
++	if (prefetch.started) {
++		pthread_mutex_lock(&prefetch.lock);
++		const int busy = prefetch.busy;
++		ready = prefetch.ready;
++		// Refresh at half the interval, so a request finds a fresh frame.
++		const int fresh = prefetchFresh(ready, now, 2);
++		const int backingOff = !capture_backoff_ready(&prefetch.backoff, now);
++		pthread_mutex_unlock(&prefetch.lock);
++		if (busy || fresh || backingOff)
++			return;
++	}
++	const int work = ready == 0;
++	struct prefetchSlot *slot = &prefetch.slot[work];
++	const size_t size = (size_t)varInfo.xres * varInfo.yres * sizeof(*slot->pixels);
++	if (size > slot->capacity) {
++		uint32_t *grown = realloc(slot->pixels, size);
++		if (!grown)
++			return;
++		slot->pixels = grown;
++		slot->capacity = size;
++	}
++	if (!prefetch.started) {
++		if (pthread_create(&prefetch.thread, NULL, prefetchThread, NULL))
++			return;
++		pthread_detach(prefetch.thread);
++		prefetch.started = 1;
++	}
++	pthread_mutex_lock(&prefetch.lock);
++	slot->var = varInfo;
++	slot->map = fbBufferMap;
++	slot->size = fbSize;
++	slot->stride = screenInfo.stride;
++	slot->maxAgeUs = maxAgeUs;
++	prefetch.work = work;
++	prefetch.busy = 1;
++	pthread_cond_broadcast(&prefetch.cond);
++	pthread_mutex_unlock(&prefetch.lock);
++}
++
++// Returns the newest prefetched frame if it is stable, matches the current
++// layout and is no older than the interval it was taken for. It stays valid
++// until the next capture.
++const uint32_t *fbdev_takePrefetched(void) {
++	prefetch.lastTakeUs = copyClockUs();
++	if (!prefetch.started)
++		return NULL;
++	pthread_mutex_lock(&prefetch.lock);
++	while (prefetch.busy && !prefetchFresh(prefetch.ready, copyClockUs(), 1))
++		pthread_cond_wait(&prefetch.cond, &prefetch.lock);
++	const int ready = prefetch.ready;
++	prefetch.ready = -1;
++	pthread_mutex_unlock(&prefetch.lock);
++	if (ready < 0)
++		return NULL;
++	const struct prefetchSlot *slot = &prefetch.slot[ready];
++	if (slot->result) {
++		prefetch.failed++;
++		return NULL;
++	}
++	if (!sameLayout(&slot->var, &varInfo) || slot->var.xoffset != varInfo.xoffset ||
++	    slot->map != fbBufferMap || slot->stride != screenInfo.stride ||
++	    copyClockUs() - slot->doneUs > slot->maxAgeUs) {
++		prefetch.stale++;
++		return NULL;
++	}
++	prefetch.used++;
++	varInfo.yoffset = slot->yoffset;
++	screenInfo.start = slot->yoffset;
++	return slot->pixels;
++}
++
++void fbdev_prefetchStats(unsigned long *used, unsigned long *stale, unsigned long *failed, unsigned long *races) {
++	*used = prefetch.used;
++	*stale = prefetch.stale;
++	*failed = prefetch.failed;
++	*races = __atomic_load_n(&prefetch.races, __ATOMIC_RELAXED);
++}
+diff -ruN baseline-source/backend/fbdev.h source/backend/fbdev.h
+--- baseline-source/backend/fbdev.h	2026-12-11 17:34:18.355225894 -0800
++++ source/backend/fbdev.h	2026-12-11 17:34:18.358710080 -0800
+@@ -15,6 +15,13 @@
+ int fbdev_checkBufferStateChange(void);
+ void fbdev_updateScreenFormat(void);
+ uint32_t *fbdev_readFrameBuffer(void);
++int fbdev_copyVisible(uint32_t *pixels);
++unsigned long fbdev_timingRaces(void);
++long fbdev_maxPollGapUs(void);
++long fbdev_pollBoundUs(void);
++void fbdev_prefetch(uint64_t maxAgeUs);
++const uint32_t *fbdev_takePrefetched(void);
++void fbdev_prefetchStats(unsigned long *used, unsigned long *stale, unsigned long *failed, unsigned long *races);
+ int fbdev_snapshot(uint32_t *pixels, size_t capacity, struct fb_var_screeninfo *layout);
+ 
+ #endif
+diff -ruN baseline-source/server.c source/server.c
+--- baseline-source/server.c	2026-12-11 17:34:18.355432374 -0800
++++ source/server.c	2026-12-11 17:34:18.358758988 -0800
+@@ -574,8 +574,12 @@
+ 				// Ignore events if they arrive before the next frame expected
+ 				timeNow = monotonicUs();
+ 
+-				// When idle, it only updates every fourth frame
+-				if (timeNow - timeLast >= (idle ? timeLimit * 4 : timeLimit)) {
++				// When idle, it only updates every fourth frame. FBDEV copies are
++				// taken only while a viewer waits for an update: frames copied
++				// while the previous update is still being sent would be
++				// overwritten unseen, and each copy costs a full uncached read.
++				if (timeNow - timeLast >= (idle ? timeLimit * 4 : timeLimit) &&
++				    (!fbdev || suspend || viewerRequestedFrame())) {
+ 					if (!suspend) {
+ 						// Perform a screen update
+ 						updateScreen();
+@@ -592,6 +596,10 @@
+ 						updateFbdevClient(client);
+ 					}
+ 				}
++				// Keep a guarded copy ready for the viewer's next request,
++				// refreshed at the update interval while the screen changes.
++				if (!includeVideo && !suspend && !idle && !viewerRequestedFrame())
++					fbdev_prefetch(timeLimit);
+ 			}
+ 		} else {
+ 			LOG("-- Server reinitialization started --\n");
+diff -ruN baseline-source/tests/test_capture.c source/tests/test_capture.c
+--- baseline-source/tests/test_capture.c	1969-12-31 16:00:00.000000000 -0800
++++ source/tests/test_capture.c	2026-12-11 17:34:18.358813011 -0800
+@@ -0,0 +1,62 @@
++// SPDX-License-Identifier: LGPL-3.0-or-later
++// FBDEV update backoff: delays start after the copies, and stay quiet.
++#include "../updatescreen.c"
++
++screen_info_t screenInfo;
++screen_format_t screenFormat;
++int activeBackend = BACKEND_FBDEV;
++int includeVideo;
++int idle;
++
++static uint32_t page[16 * 8];
++static const uint32_t *prefetched;
++static int copyResult, copies, reads;
++
++uint32_t *readFrameBuffer(void) {
++	reads++;
++	return page;
++}
++
++int video_read_frame(const uint32_t **pixels) { return -1; }
++const uint32_t *fbdev_takePrefetched(void) { return prefetched; }
++void fbdev_prefetchStats(unsigned long *used, unsigned long *stale, unsigned long *failed, unsigned long *races) {
++	*used = *stale = *failed = *races = 0;
++}
++unsigned long fbdev_timingRaces(void) { return 0; }
++long fbdev_maxPollGapUs(void) { return 0; }
++long fbdev_pollBoundUs(void) { return 0; }
++void rfbMarkRectAsModified(rfbScreenInfoPtr screen, int x1, int y1, int x2, int y2) {}
++
++int fbdev_copyVisible(uint32_t *pixels) {
++	copies++;
++	usleep(20000);
++	memcpy(pixels, page, sizeof(page));
++	return copyResult;
++}
++
++int main(void) {
++	static uint32_t previous[16 * 8];
++	screenInfo.width = 16;
++	screenInfo.height = 8;
++	screenInfo.stride = 64;
++	vncBuffer = previous;
++	page[3] = 1;
++
++	// Four 20 ms races outlast the first 50 ms delay; it must still apply.
++	copyResult = 1;
++	snapshotBackoff.skips = CAPTURE_BACKOFF_FREE_SKIPS - 1;
++	assert(!stableSnapshot() && copies == CAPTURE_ATTEMPTS);
++	assert(!capture_backoff_ready(&snapshotBackoff, captureClockUs()));
++
++	// While backing off, updates neither sample nor copy, and stay idle.
++	reads = copies = 0;
++	updateScreen();
++	assert(idle && !copies && reads == 1);
++
++	// A verified capture-ahead frame ends the backoff.
++	prefetched = page;
++	updateScreen();
++	assert(!idle && previous[3] == 1 && !snapshotBackoff.skips);
++	assert(capture_backoff_ready(&snapshotBackoff, captureClockUs()));
++	return 0;
++}
+diff -ruN baseline-source/tests/test_fbdev.c source/tests/test_fbdev.c
+--- baseline-source/tests/test_fbdev.c	1969-12-31 16:00:00.000000000 -0800
++++ source/tests/test_fbdev.c	2026-12-11 17:40:09.430694328 -0800
+@@ -0,0 +1,113 @@
++// SPDX-License-Identifier: LGPL-3.0-or-later
++// Page-flip guard and capture-ahead policy against a fake FBDEV device.
++#include <sys/ioctl.h>
++#include <linux/fb.h>
++#include <stdio.h>
++#include <unistd.h>
++
++#define DISPLAY_MODE_PATH "test_display_mode"
++#define PREFETCH_UNUSED_US 100000ULL
++
++static struct fb_var_screeninfo fakeVar;
++static int racing, switchRate, delayPoll;
++static unsigned long ioctls;
++
++static void writeMode(const char *mode) {
++	FILE *file = fopen(DISPLAY_MODE_PATH, "w");
++	fputs(mode, file);
++	fclose(file);
++}
++
++static int fakeIoctl(int fd, unsigned long request, void *arg) {
++	const unsigned long call = __atomic_add_fetch(&ioctls, 1, __ATOMIC_SEQ_CST);
++	if (request != FBIOGET_VSCREENINFO)
++		return -1;
++	if (switchRate) {
++		switchRate = 0;
++		writeMode("1080p60hz\n");
++		usleep(18000);
++	}
++	if (delayPoll) {
++		delayPoll = 0;
++		usleep(18000);
++	}
++	struct fb_var_screeninfo *var = arg;
++	*var = fakeVar;
++	if (racing)
++		var->yoffset = call & 1 ? 0 : fakeVar.yres;
++	return 0;
++}
++
++#define ioctl(fd, request, arg) fakeIoctl(fd, request, arg)
++#include "../backend/fbdev.c"
++#undef ioctl
++
++screen_info_t screenInfo;
++screen_format_t screenFormat;
++
++static void sleepPrefetching(uint64_t us, int keepTaking) {
++	const uint64_t end = copyClockUs() + us;
++	while (copyClockUs() < end) {
++		if (keepTaking)
++			prefetch.lastTakeUs = copyClockUs();
++		fbdev_prefetch(10000);
++		usleep(1000);
++	}
++	waitPrefetch(0);
++}
++
++int main(void) {
++	fakeVar.xres = fakeVar.xres_virtual = 16;
++	fakeVar.yres = 8;
++	fakeVar.yres_virtual = 16;
++	fakeVar.bits_per_pixel = 32;
++	varInfo = fakeVar;
++	screenInfo.width = 16;
++	screenInfo.height = 8;
++	screenInfo.stride = 64;
++	fbSize = (size_t)screenInfo.stride * fakeVar.yres_virtual;
++	fbBufferMap = calloc(1, fbSize);
++	uint32_t pixels[16 * 8];
++
++	// A copy taken at 24 Hz with an 18 ms poll gap is safe at 24 Hz, but not
++	// if the mode switched to 60 Hz during the copy.
++	writeMode("1080p24hz\n");
++	struct fb_var_screeninfo before = fakeVar;
++	assert(pollBoundUs() == 31250);
++	delayPoll = 1;
++	assert(!guardedCopy(&before, copyClockUs(), pollBoundUs(), fbBufferMap, 64, pixels));
++	switchRate = 1;
++	assert(guardedCopy(&before, copyClockUs(), pollBoundUs(), fbBufferMap, 64, pixels) == 1);
++	assert(pollBoundUs() == 12500);
++
++	// Failed capture-ahead batches back off instead of retrying every 5 ms.
++	racing = 1;
++	sleepPrefetching(400000, 1);
++	pthread_mutex_lock(&prefetch.lock);
++	const unsigned int skips = prefetch.backoff.skips;
++	pthread_mutex_unlock(&prefetch.lock);
++	assert(skips >= CAPTURE_BACKOFF_FREE_SKIPS && skips <= CAPTURE_BACKOFF_FREE_SKIPS + 6);
++
++	// A clean direct copy ends the capture-ahead backoff.
++	racing = 0;
++	int copied = 1;
++	for (int i = 0; i < 4 && copied == 1; i++)
++		copied = fbdev_copyVisible(pixels);
++	assert(!copied);
++	assert(!prefetch.backoff.skips && !prefetch.backoff.notBeforeUs);
++
++	// Without update requests, capture-ahead stops after PREFETCH_UNUSED_US.
++	assert(!fbdev_takePrefetched());
++	const unsigned long start = __atomic_load_n(&ioctls, __ATOMIC_SEQ_CST);
++	sleepPrefetching(150000, 0);
++	const unsigned long stopped = __atomic_load_n(&ioctls, __ATOMIC_SEQ_CST);
++	assert(stopped > start);
++	sleepPrefetching(100000, 0);
++	assert(__atomic_load_n(&ioctls, __ATOMIC_SEQ_CST) == stopped);
++	(void)fbdev_takePrefetched();
++	sleepPrefetching(20000, 0);
++	assert(__atomic_load_n(&ioctls, __ATOMIC_SEQ_CST) > stopped);
++
++	unlink(DISPLAY_MODE_PATH);
++	return 0;
++}
+diff -ruN baseline-source/updatescreen.c source/updatescreen.c
+--- baseline-source/updatescreen.c	2026-12-11 17:34:18.355767575 -0800
++++ source/updatescreen.c	2026-12-11 17:34:18.358882707 -0800
+@@ -3,11 +3,106 @@
+ 
+ #include "updatescreen.h"
+ #include "backend/video.h"
++#include "backend/capture_backoff.h"
+ 
+ uint32_t *vncBuffer;
+ rfbScreenInfoPtr vncScreen;
+ int blank;
+ 
++#define CAPTURE_ATTEMPTS 4
++#ifndef CAPTURE_STATS_SECONDS
++#define CAPTURE_STATS_SECONDS 60
++#endif
++
++static uint32_t *snapshot;
++static size_t snapshotCapacity;
++// Copies slower than Kodi's page flips (high resolutions under load) can race
++// repeatedly. Raced copies are never published; keep the last verified frame
++// and back off instead of retrying on every loop.
++static struct capture_backoff snapshotBackoff;
++static struct {
++	unsigned long stable, raced, skipped, copies;
++	unsigned long lastRaced, lastSkipped, lastPrefetchRaces;
++	long long copyUs;
++	long maxCopyUs;
++	time_t lastLog;
++} captureStats;
++
++static long elapsedUs(const struct timespec *start) {
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	return (now.tv_sec - start->tv_sec) * 1000000L + (now.tv_nsec - start->tv_nsec) / 1000;
++}
++
++static uint64_t captureClockUs(void) {
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	return (uint64_t)now.tv_sec * 1000000ULL + now.tv_nsec / 1000ULL;
++}
++
++static void logCaptureStats(void) {
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	if (now.tv_sec - captureStats.lastLog < CAPTURE_STATS_SECONDS)
++		return;
++	unsigned long used, stale, failed, races;
++	fbdev_prefetchStats(&used, &stale, &failed, &races);
++	if (captureStats.raced != captureStats.lastRaced || captureStats.skipped != captureStats.lastSkipped ||
++	    races != captureStats.lastPrefetchRaces)
++		LOG(" Capture-ahead: %lu used, %lu too old, %lu failed, %lu page-flip races retried.\n",
++			used, stale, failed, races);
++	if (captureStats.raced != captureStats.lastRaced || captureStats.skipped != captureStats.lastSkipped)
++		LOG(" Capture: %lu stable, %lu page-flip races retried (%lu by poll delay), %lu skipped, copy mean %lld us max %ld us, poll gap max %ld us (bound %ld us).\n",
++			captureStats.stable, captureStats.raced, fbdev_timingRaces(), captureStats.skipped,
++			captureStats.copyUs / (long long)(captureStats.copies ? captureStats.copies : 1), captureStats.maxCopyUs,
++			fbdev_maxPollGapUs(), fbdev_pollBoundUs());
++	captureStats.lastRaced = captureStats.raced;
++	captureStats.lastSkipped = captureStats.skipped;
++	captureStats.lastPrefetchRaces = races;
++	captureStats.lastLog = now.tv_sec;
++}
++
++// Returns a private copy of the visible FBDEV page taken while no page flip
++// was observed, or NULL if none could be taken (the caller retries later).
++static const uint32_t *stableSnapshot(void) {
++	const size_t size = (size_t)screenInfo.width * screenInfo.height * sizeof(*snapshot);
++	if (size > snapshotCapacity) {
++		uint32_t *grown = realloc(snapshot, size);
++		if (!grown) {
++			LOG(" Cannot allocate the capture snapshot.\n");
++			exit(EXIT_FAILURE);
++		}
++		snapshot = grown;
++		snapshotCapacity = size;
++	}
++	if (!capture_backoff_ready(&snapshotBackoff, captureClockUs()))
++		return NULL;
++	int result = 1;
++	for (int attempt = 0; attempt < CAPTURE_ATTEMPTS && result > 0; attempt++) {
++		struct timespec start;
++		clock_gettime(CLOCK_MONOTONIC, &start);
++		result = fbdev_copyVisible(snapshot);
++		long copyUs = elapsedUs(&start);
++		if (!result) {
++			captureStats.copies++;
++			captureStats.copyUs += copyUs;
++		}
++		if (copyUs > captureStats.maxCopyUs)
++			captureStats.maxCopyUs = copyUs;
++		if (result == 1)
++			captureStats.raced++;
++	}
++	if (result) {
++		captureStats.skipped++;
++		// Time the delay from the end of the copies, which can take most of it.
++		capture_backoff_skip(&snapshotBackoff, captureClockUs());
++	} else {
++		captureStats.stable++;
++		capture_backoff_reset(&snapshotBackoff);
++	}
++	logCaptureStats();
++	return result ? NULL : snapshot;
++}
+ int updateScreenFull(void) {
+ 	const uint32_t *fb = readFrameBuffer();
+ 	if (includeVideo) {
+@@ -16,9 +111,14 @@
+ 			exit(66);
+ 		if (captured > 0)
+ 			return 0;
++	} else if (activeBackend == BACKEND_FBDEV) {
++		fb = stableSnapshot();
++		if (!fb)
++			return 0;
+ 	}
++	const int packed = includeVideo || activeBackend == BACKEND_FBDEV;
+ 	for (size_t y = 0; y < screenInfo.height; y++) {
+-		const uint32_t *row = includeVideo ? fb + y * screenInfo.width :
++		const uint32_t *row = packed ? fb + y * screenInfo.width :
+ 			fb + (screenInfo.start + y) * (screenInfo.stride / sizeof(*fb));
+ 		memcpy(vncBuffer + y * screenInfo.width, row, screenInfo.width * sizeof(*fb));
+ 	}
+@@ -26,6 +126,46 @@
+ 	return 1;
+ }
+ 
++// Copy only rows that differ from the private buffer; both are cached memory,
++// so an exact comparison is cheap and cannot miss sparse changes.
++static void updateChangedRows(const uint32_t *source) {
++	int first = -1, last = -1;
++	const size_t rowBytes = screenInfo.width * sizeof(*source);
++	for (unsigned int row = 0; row < screenInfo.height; row++) {
++		const size_t offset = (size_t)row * screenInfo.width;
++		if (memcmp(vncBuffer + offset, source + offset, rowBytes)) {
++			memcpy(vncBuffer + offset, source + offset, rowBytes);
++			if (first < 0)
++				first = row;
++			last = row;
++			idle = 0;
++		}
++	}
++	if (first >= 0)
++		rfbMarkRectAsModified(vncScreen, 0, first, screenInfo.width, last + 1);
++}
++
++// Samples the visible page like the stock change detection, stopping at the
++// first difference. A guarded copy costs a full uncached read, so an unchanged
++// screen is only sampled; the varying offsets cover every pixel over time.
++static int visiblePageSampledUnchanged(void) {
++	const uint32_t *fb = readFrameBuffer();
++	const int slip = screenInfo.height < 540 ? 2 : screenInfo.height < 720 ? 3 :
++		screenInfo.height < 1080 ? 4 : screenInfo.height < 1440 ? 5 : 6;
++	const int step = SQUARE(slip) - 1;
++	const int shift = rand() % step;
++	const size_t pitch = screenInfo.stride / sizeof(*fb);
++	for (unsigned int y = 0; y < screenInfo.height; y++) {
++		const uint32_t *row = fb + (screenInfo.start + y) * pitch;
++		const uint32_t *previous = vncBuffer + (size_t)y * screenInfo.width;
++		for (unsigned int x = (y * slip + shift) % step; x < screenInfo.width; x += step) {
++			if (previous[x] != row[x])
++				return 0;
++		}
++	}
++	return 1;
++}
++
+ void updateScreen(void) {
+ 	int x, y, xMin, yMin, xMax, yMax;
+ 	int slip, step, shift;
+@@ -53,19 +193,27 @@
+ 			exit(66);
+ 		if (captured > 0)
+ 			return;
+-		int first = -1, last = -1;
+-		for (unsigned int row = 0; row < screenInfo.height; row++) {
+-			const size_t offset = (size_t)row * screenInfo.width;
+-			if (memcmp(vb + offset, composite + offset, screenInfo.width * sizeof(*composite))) {
+-				memcpy(vb + offset, composite + offset, screenInfo.width * sizeof(*composite));
+-				if (first < 0)
+-					first = row;
+-				last = row;
++		updateChangedRows(composite);
++		return;
++	}
++	if (activeBackend == BACKEND_FBDEV) {
++		const uint32_t *stable = fbdev_takePrefetched();
++		if (stable) {
++			capture_backoff_reset(&snapshotBackoff);
++			logCaptureStats();
++		} else {
++			// While backing off, neither sample nor copy; staying idle also
++			// keeps capture-ahead from bypassing the delay.
++			if (!capture_backoff_ready(&snapshotBackoff, captureClockUs()) ||
++			    visiblePageSampledUnchanged())
++				return;
++			stable = stableSnapshot();
++			if (!stable) {
+ 				idle = 0;
++				return;
+ 			}
+ 		}
+-		if (first >= 0)
+-			rfbMarkRectAsModified(vncScreen, 0, first, screenInfo.width, last + 1);
++		updateChangedRows(stable);
+ 		return;
+ 	}
+ 
+@@ -121,14 +269,14 @@
+ 			memcpy(vncBuffer + vbOffset, fb + fbOffset, screenInfo.width * BPP / CHAR_BIT);
+ 		}
+ 
+-		rfbMarkRectAsModified(vncScreen, xMin, yMin, xMax, yMax);
++		rfbMarkRectAsModified(vncScreen, xMin, yMin, xMax + 1, yMax + 1);
+ 	}
+ }
+ 
+ void clearScreen(void) {
+ 	if (!blank) {
+ 		memset(vncBuffer, 0, screenFormat.size);
+-		rfbMarkRectAsModified(vncScreen, 0, 0, screenInfo.width - 1, screenInfo.height - 1);
++		rfbMarkRectAsModified(vncScreen, 0, 0, screenInfo.width, screenInfo.height);
+ 		blank = 1; // The buffer is filled with a blank frame only once
+ 		idle = 1;
+ 	}
