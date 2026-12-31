@@ -253,7 +253,11 @@ def verify_measurement(result, before, after, reverse, seconds):
         raise CandidateError('Traffic stopped after %.1f of %d seconds' % (duration, seconds),
                              reason='timeout')
     if bps < MIN_BPS:
-        raise CandidateError('%s reached %d Mbit/s without packet errors. Calibration needs %d Mbit/s'
+        logging.getLogger('ethernet-calibration').info(
+            'iPerf3 %ds %s: %d Mbit/s, TCP retransmits %s, no new Ethernet CRC errors',
+            seconds, 'download' if reverse else 'upload', bps // 1_000_000,
+            sent.get('retransmits', 'unavailable'))
+        raise CandidateError('%s reached %d Mbit/s without new CRC errors. Calibration needs %d Mbit/s'
                              % ('Download' if reverse else 'Upload', bps // 1_000_000,
                                 MIN_BPS // 1_000_000), reason='slow', bps=bps,
                              direction='receive' if reverse else 'send')
@@ -1065,7 +1069,7 @@ class Job:
                 # Only packet errors show a timing problem; a slow or interrupted test at a
                 # clean timing points at the server or network, so nothing is moved.
                 speed = (direction, int(error.bps), MIN_BPS) if error.reason == 'slow' else None
-                raise Inconclusive('The current timing showed no packet errors but did not pass '
+                raise Inconclusive('The current timing showed no new CRC errors but did not pass '
                                    'the 30-second check (%s); it was kept' % error,
                                    speed=speed,
                                    reason={'slow': 'too_slow',
@@ -1101,14 +1105,25 @@ class Job:
                                % error, reason='unreachable')
 
     @staticmethod
-    def unverified(error):
-        detail = ''
-        if error.reason == 'slow':
-            direction = {'send': 'Upload', 'receive': 'Download'}.get(error.direction, 'Test')
-            detail = ' (%s reached %d Mbit/s, minimum %d Mbit/s)' % (
-                direction, error.bps // 1_000_000, MIN_BPS // 1_000_000)
-        return Inconclusive('No timing passed the 30-second checks%s; the previous setting '
-                            'was kept' % detail, reason='unverified')
+    def verification_detail(error, index, direction):
+        check = {'send': 'upload', 'receive': 'download'}.get(direction, 'link check')
+        if isinstance(error, CRCError):
+            detail = 'detected new Ethernet CRC errors'
+        elif error.reason == 'slow':
+            detail = 'reached %d Mbit/s (minimum %d Mbit/s)' % (
+                error.bps // 1_000_000, MIN_BPS // 1_000_000)
+        elif error.reason == 'timeout':
+            detail = 'timed out'
+        elif error.reason == 'link':
+            detail = 'failed to establish a usable link'
+        else:
+            detail = 'did not complete'
+        return 'Timing %d %s %s.' % (index, check, detail)
+
+    @staticmethod
+    def unverified(detail):
+        return Inconclusive('No timing passed the 30-second checks. %s '
+                            'The previous setting was kept.' % detail, reason='unverified')
 
     def diagnose(self, outcomes, original=None):
         """Explain an empty scan; blame the cable only if the current timing also failed on CRC."""
@@ -1252,19 +1267,25 @@ class Job:
                 clean.discard(current)
             if not clean:
                 raise self.diagnose(outcomes, current)
-            last_error = None
-            for attempt in range(MAX_VERIFICATION_ATTEMPTS):
+            last_failure = None
+            # A short screen can miss marginal timings. Allow one more distinct
+            # candidate only when full verification actually detected corruption.
+            attempts_left = MAX_VERIFICATION_ATTEMPTS
+            extra_crc_attempt = True
+            while attempts_left:
+                attempts_left -= 1
                 chosen, window = choose_window(clean, original)
                 repetitions = 2 if window[1] - window[0] < 2 else 1
                 try:
                     self.check_budget(60 * repetitions, 2 * repetitions)
                 except Inconclusive:
-                    if last_error is None:
+                    if last_failure is None:
                         raise
-                    # A failed attempt already explains the outcome better than the budget.
-                    raise self.unverified(last_error) from last_error
+                    # Describe the last measured candidate, not the untried one.
+                    raise self.unverified(last_failure)
                 self.adapter.write('set ' + str(chosen))
                 rounds = []
+                direction = None
                 try:
                     self.wait_ready()
                     self.settle()
@@ -1273,12 +1294,15 @@ class Job:
                         # Re-apply between narrow-window rounds (new driver generation) so the
                         # timing is shown to apply again, not only once.
                         if repetition:
+                            direction = None
                             self.adapter.write('set ' + str(chosen))
                             self.wait_ready()
                             self.settle()
                             source = self.adapter.address()
                         measurements = {}
-                        for direction, reverse in (('send', False), ('receive', True)):
+                        # Exercise the receive path first after a CRC-triggered
+                        # scan. A failed download saves a full upload at this timing.
+                        for direction, reverse in (('receive', True), ('send', False)):
                             self.update({'phase': 'verifying_' + direction, 'candidate': chosen,
                                          'verification_round': repetition + 1,
                                          'verification_rounds': repetitions})
@@ -1289,11 +1313,14 @@ class Job:
                     raise
                 except CandidateError as error:
                     clean.remove(chosen)
-                    last_error = error
+                    last_failure = self.verification_detail(error, chosen, direction)
                     self.update({'phase': 'verification_failed', 'candidate': chosen,
-                                 'candidate_error': str(error)})
-                    if attempt + 1 == MAX_VERIFICATION_ATTEMPTS or not clean:
-                        raise self.unverified(error) from error
+                                 'candidate_error': '%s (%s)' % (last_failure, error)})
+                    if direction and isinstance(error, CRCError) and extra_crc_attempt:
+                        attempts_left += 1
+                        extra_crc_attempt = False
+                    if not attempts_left or not clean:
+                        raise self.unverified(last_failure) from error
             if self.lease_error is not None:
                 raise CalibrationError('Driver rollback lease failed')
             profile = {'schema': 1, 'identity': self.adapter.identity, 'index': chosen,

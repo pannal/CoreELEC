@@ -913,6 +913,88 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual((self.adapter.index, self.adapter.commands), (30, []))
         self.assertEqual(server.calls, [(30, 2, []), (30, 30, [])])
 
+    def test_sustained_slow_reverse_test_logs_retransmits_without_starting_search(self):
+        job, server = self.lan_job(lambda index, seconds: iperf_result(
+            seconds, bps=284_000_000, retransmits=203))
+        with self.assertLogs('ethernet-calibration', level='INFO') as records:
+            with self.assertRaises(cal.Inconclusive) as raised:
+                job.run()
+        self.assertEqual(raised.exception.speed, ('probe', 284_000_000, 800_000_000))
+        commands = [c.args[0] for c in cal.run_command.call_args_list if c.args[0][0] == 'iperf3']
+        self.assertEqual([cmd[cmd.index('-t') + 1] for cmd in commands], ['2', '5'])
+        self.assertTrue(all('-R' in cmd for cmd in commands))
+        self.assertIn('5s download: 284 Mbit/s, TCP retransmits 203', records.output[-1])
+        self.assertEqual(self.adapter.commands, [])
+        self.assertIsNone(self.store.load())
+
+    def test_lan_crc_allows_third_distinct_candidate_and_requires_both_narrow_rounds(self):
+        # The midpoint fails under sustained download, then the lower neighbour fails.
+        job, server = self.lan_job(self.crc_at(
+            lambda index, seconds, leased: not leased or index not in (29, 30, 31)
+            or (seconds == 30 and index != 31)))
+        job.run()
+        verified = [index for index, seconds, _ in server.calls if seconds == 30]
+        self.assertEqual(verified, [30, 29, 31, 31, 31, 31])
+        commands = [c.args[0] for c in cal.run_command.call_args_list
+                    if c.args[0][0] == 'iperf3' and
+                    c.args[0][c.args[0].index('-t') + 1] == '30']
+        self.assertEqual(['-R' in cmd for cmd in commands], [True, True, True, False, True, False])
+        self.assertEqual(self.adapter.commands.count('set 31'), 3)
+        saved = self.store.load()
+        self.assertEqual(cal.validate_profile(saved, self.adapter.identity), 31)
+        self.assertEqual(len(saved['verification']['rounds']), 2)
+        self.assertEqual(job.traffic_seconds, 2 + 64 + 6 * 30)
+        self.assertLessEqual(job.traffic_bytes, cal.MAX_LAN_TRAFFIC_BYTES)
+
+    def test_lan_repeated_crc_stops_after_three_distinct_timings(self):
+        job, server = self.lan_job(self.crc_at(
+            lambda index, seconds, leased: not leased or seconds == 30))
+        with self.assertRaises(cal.Inconclusive) as raised:
+            job.run()
+        checks = [i for i, s, _ in server.calls if s == 30]
+        self.assertEqual(len(checks), 3)
+        self.assertEqual(len(set(checks)), 3)
+        self.assertIn('Timing %d download detected new Ethernet CRC errors' % checks[-1],
+                      str(raised.exception))
+        self.assertEqual((self.adapter.index, self.adapter.lease), (30, False))
+        self.assertIsNone(self.store.load())
+
+    def test_lan_no_partial_third_attempt_when_budget_too_small(self):
+        job, server = self.lan_job(self.crc_at(
+            lambda index, seconds, leased: not leased or index not in (29, 30, 31)
+            or seconds == 30))
+        with mock.patch.object(cal, 'MAX_LAN_TRAFFIC_SECONDS', 245):
+            with self.assertRaises(cal.Inconclusive) as raised:
+                job.run()
+        self.assertEqual(raised.exception.reason, 'unverified')
+        self.assertIn('Timing 29', str(raised.exception))
+        self.assertIn('CRC', str(raised.exception))
+        self.assertIn('download', str(raised.exception))
+        self.assertEqual([i for i, s, _ in server.calls if s == 30], [30, 29])
+        self.assertEqual((self.adapter.index, self.adapter.lease), (30, False))
+        self.assertIsNone(self.store.load())
+
+    def test_lan_repeated_low_uploads_stop_after_two_and_explain_direction(self):
+        def outcome(index, seconds):
+            if not self.adapter.lease:
+                self.adapter.crc += 1
+            if seconds == 30:
+                checks.append(index)
+                if len(checks) % 2 == 0:
+                    return iperf_result(seconds, bps=460_000_000)
+            return iperf_result(seconds)
+        checks = []
+        job, server = self.lan_job(outcome)
+        with self.assertRaises(cal.Inconclusive) as raised:
+            job.run()
+        self.assertEqual(raised.exception.reason, 'unverified')
+        self.assertIn('upload', str(raised.exception))
+        self.assertIn('460 Mbit/s', str(raised.exception))
+        self.assertEqual(len(checks), 4)
+        self.assertEqual(len(set(checks)), 2)
+        self.assertEqual((self.adapter.index, self.adapter.lease), (30, False))
+        self.assertIsNone(self.store.load())
+
     def test_slow_first_download_gets_one_longer_check_then_both_full_checks(self):
         job, server = self.lan_job(lambda index, seconds: iperf_result(
             seconds, bps=790_000_000 if seconds == 2 else 928_000_000))
@@ -1460,7 +1542,7 @@ class TransactionTests(unittest.TestCase):
                     job.run()
                 saved = self.store.load()
                 self.assertEqual(saved['index'], expected)
-                self.assertEqual(verification, [False, True, False, True])
+                self.assertEqual(verification, [True, False, True, False])
                 self.assertEqual(len(saved['verification']['rounds']), 2)
                 self.assertEqual(self.adapter.commands.count('set ' + str(expected)), 3)
 
@@ -1515,7 +1597,7 @@ class TransactionTests(unittest.TestCase):
             if seconds == 30:
                 verified.append(self.adapter.index)
                 if self.adapter.index == 30 and verified.count(30) == 4:
-                    raise cal.CandidateError('CRC in second receive round')
+                    raise cal.CandidateError('CRC in second upload round')
             return evidence()
 
         with mock.patch.object(job, 'test', side_effect=test):

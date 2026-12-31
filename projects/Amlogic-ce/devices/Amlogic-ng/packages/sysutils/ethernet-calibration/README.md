@@ -115,6 +115,13 @@ measurements count toward the traffic budget. A second slow result without
 CRC errors stops the job without changing the timing. A successful retry
 still requires the full 30-second upload and download checks. The retry
 does not apply to the scan or to full verification.
+
+To compare the retry with a shell test, run `iperf3 -c SERVER -p PORT -R -t 5`
+on the box using the same server and port. The server sends data to the box.
+Omitting `-R` tests upload instead. The service logs slow measurements with
+their direction, duration, rate and sender TCP retransmissions when available.
+TCP retransmissions alone do not trigger a timing change.
+
 These initial checks run before `begin`, so a stopped server fails immediately with
 `reason: unreachable` and no timing change. If that test times out, a 1 KB
 iPerf3 test checks that the server still answers. A bare TCP connect is never
@@ -204,6 +211,9 @@ about 12 minutes including both narrow-window verification rounds. The pre-test
 dialog states that estimate and the 25-minute policy limit. No recovery
 or verification gate is shortened merely to make the progress bar finish sooner.
 
+After a CRC-triggered scan, each candidate is checked for download first.
+A failed download skips the 30-second upload at that timing. The initial
+full check of the unchanged timing still runs upload first.
 Wide windows require 30 seconds in each direction. Narrow windows require two
 complete 30-second bidirectional rounds, with the timing re-applied between rounds.
 Every round must pass; narrower demonstrated timing margin is displayed
@@ -240,9 +250,12 @@ factory registers captured at boot need not equal that index. If iperf3 times ou
 and the link or address is lost while checking for CRC, only that timing is
 rejected; the job continues.
 Verification failure removes that candidate and recomputes the remaining clean
-windows; up to two verification attempts run while the budget allows, with the verification strength
-required for its remaining window. If the budget runs out after a failed attempt,
-the result is `unverified`. No verified candidate or insufficient server
+windows. Up to two verification attempts run while the budget allows.
+If a full traffic check detects new hardware CRC errors, one additional
+distinct candidate may be tried. The entire verification for the new window
+must fit the remaining budget, including both rounds for a narrow window.
+If the budget runs out after a failed attempt, the result is `unverified`
+and identifies the last timing tested, the failed check and its cause. No verified candidate or insufficient server
 capacity means **no new saved profile**; previous timing/profile are retained.
 Server refusal, identity/route/counter-reset errors and cancellation still abort
 without trying to hide inconclusive measurements.
