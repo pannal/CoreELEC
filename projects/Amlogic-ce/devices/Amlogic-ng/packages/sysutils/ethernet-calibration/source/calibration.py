@@ -71,7 +71,7 @@ SHARE_RESUME_SECONDS = 60
 SHARE_RESUME_BYTES = 4 * 1024 ** 2
 SHARE_BASELINE_WAIT_SECONDS = 60
 # Screen every timing, highest first.
-SHARE_CANDIDATES = tuple(range(31, -1, -1))
+TIMING_BANKS = (0, 16, 32, 48)
 # A full sweep takes ~15 min on hardware (bad timings ~27 s each for failed link/DHCP
 # recovery, good ~14 s) plus ~45 s per verification and a retry; ~17 min worst seen.
 # Stay under the settings add-on's 30 min share-reader limit.
@@ -195,7 +195,7 @@ def icmp_burst(address, device, cancel, count=SHARE_PING_COUNT, size=SHARE_PING_
 
 def choose_window(clean, previous=None):
     windows = []
-    for base in (0, 16):
+    for base in TIMING_BANKS:
         start = None
         for index in range(base, base + 17):
             if index < base + 16 and index in clean:
@@ -279,14 +279,14 @@ def read_json(path):
     return result
 
 
-def validate_profile(profile, identity):
+def validate_profile(profile, identity, maximum=63):
     if (not isinstance(profile, dict) or type(profile.get('schema')) is not int or
             profile.get('schema') not in (1, 2, 3, 4, 5)):
         raise CalibrationError('Unsupported calibration profile schema')
     if profile.get('identity') != identity:
         raise CalibrationError('Saved profile no longer matches the adapter/backend; recalibrate')
     index = profile.get('index')
-    if type(index) is not int or not 0 <= index <= 31:
+    if type(index) is not int or not 0 <= index <= maximum:
         raise CalibrationError('Invalid saved timing index')
     if profile['schema'] == 5:
         validate_share_profile(profile)
@@ -311,7 +311,7 @@ def validate_profile(profile, identity):
     if window is not None:
         if (not isinstance(window, list) or len(window) != 2 or
                 any(type(value) is not int for value in window) or
-                not 0 <= window[0] <= index <= window[1] <= 31 or
+                not 0 <= window[0] <= index <= window[1] <= 63 or
                 window[0] // 16 != window[1] // 16):
             raise CalibrationError('Invalid saved timing window')
         narrow = window[1] - window[0] < 2
@@ -349,7 +349,7 @@ def validate_share_profile(profile):
         index, window = profile['index'], profile['window']
         if (not isinstance(window, list) or len(window) != 2 or
                 any(type(value) is not int for value in window) or
-                not 0 <= window[0] <= index <= window[1] <= 31 or
+                not 0 <= window[0] <= index <= window[1] <= 63 or
                 window[0] // 16 != window[1] // 16):
             raise ValueError('Invalid share timing window')
         stamp = profile.get('verified_at')
@@ -525,13 +525,13 @@ class ProfileStore:
                 if current != content:
                     self.replace_bytes(name, content)
 
-    def save(self, profile, identity, accept, apply_first=False, commit=None):
+    def save(self, profile, identity, accept, apply_first=False, commit=None, maximum=63):
         """Save profile, keeping the last distinct valid timing as the rollback slot.
 
         With apply_first the driver change is made and checked before any file is
         replaced, so an interrupted save never leaves an unconfirmed timing for boot.
         """
-        index = validate_profile(profile, identity)
+        index = validate_profile(profile, identity, maximum)
         snapshot = self.snapshot()
         previous = self.load()
         older = self.load('previous')
@@ -544,7 +544,7 @@ class ProfileStore:
             if value is None:
                 return None
             try:
-                return validate_profile(value, identity)
+                return validate_profile(value, identity, maximum)
             except CalibrationError:
                 return None
 
@@ -609,6 +609,12 @@ def run_command(arguments, timeout=5, cancel=None, allow_failure=False, poll=Non
                 process.communicate()
 
 
+def timing_limit(adapter):
+    # ABI 1 originally supported only the two banks without PHY RX delay.
+    value = getattr(adapter, 'max_index', 31)
+    return 63 if type(value) is int and value == 63 else 31
+
+
 class Adapter:
     def __init__(self, root):
         self.root = Path(root)
@@ -623,7 +629,7 @@ class Adapter:
         return result
 
     def read_identity(self):
-        self.capabilities()
+        self.max_index = self.capabilities().get('max_index', 31)
         model = (DT_ROOT / 'model').read_bytes().rstrip(b'\0').decode()
         dt_id = (DT_ROOT / 'amlogic-dt-id').read_bytes().rstrip(b'\0').decode()
         if model != 'UGOOS AM6B' or dt_id != 'g12b_AM6b_b4g':
@@ -902,6 +908,10 @@ class Job:
     def check_budget(self, seconds, tests=1):
         max_seconds = MAX_LAN_TRAFFIC_SECONDS
         max_bytes = MAX_LAN_TRAFFIC_BYTES
+        if timing_limit(self.adapter) == 63:
+            # Reserve another 32 two-second probes with the per-test overhead.
+            max_seconds += 64
+            max_bytes += 32 * 4 * 1_000_000_000 // 8
         reserved = 1_000_000_000 * (seconds + 2 * tests) // 8
         if (self.traffic_seconds + seconds > max_seconds or
                 self.traffic_bytes + reserved > max_bytes or
@@ -1238,11 +1248,12 @@ class Job:
             clean = set()
             outcomes = {}
             self.scan_probe = True
-            for index in range(32):
+            count = timing_limit(self.adapter) + 1
+            for index in range(count):
                 if self.cancel.is_set():
                     raise Cancelled('Calibration cancelled')
                 self.update({'phase': 'scanning', 'candidate': index,
-                             'candidate_number': index + 1, 'candidate_total': 32,
+                             'candidate_number': index + 1, 'candidate_total': count,
                              'activity': 'applying'})
                 self.adapter.write('set ' + str(index))
                 try:
@@ -1343,11 +1354,11 @@ class Job:
             changed = True
             if active is not None and active.get('schema') == 1:
                 try:
-                    changed = validate_profile(active, self.adapter.identity) != chosen
+                    changed = validate_profile(active, self.adapter.identity, timing_limit(self.adapter)) != chosen
                 except CalibrationError:
                     pass
             # Refresh the evidence; the save keeps the distinct previous timing.
-            self.store.save(profile, self.adapter.identity, accept)
+            self.store.save(profile, self.adapter.identity, accept, maximum=timing_limit(self.adapter))
             accepted = True
             # The saved timing may match while the running one moved (e.g. after Use factory).
             changed = changed or chosen != current
@@ -1441,7 +1452,7 @@ class ShareJob(Job):
             try:
                 saved = self.store.load(name)
                 if saved is not None:
-                    index = validate_profile(saved, self.adapter.identity)
+                    index = validate_profile(saved, self.adapter.identity, timing_limit(self.adapter))
                     if index not in result:
                         result.append(index)
             except CalibrationError as error:
@@ -1627,7 +1638,7 @@ class ShareJob(Job):
     @staticmethod
     def runs(tested):
         """Contiguous clean runs inside one inversion bank; untested timings break a run."""
-        for base in (0, 16):
+        for base in TIMING_BANKS:
             run = []
             for index in range(base, base + 16):
                 if tested.get(index):
@@ -1667,7 +1678,7 @@ class ShareJob(Job):
 
     def probe(self, tested, index):
         self.update({'phase': 'share_scanning', 'candidate': index,
-                     'candidate_number': len(tested) + 1, 'candidate_total': len(SHARE_CANDIDATES),
+                     'candidate_number': len(tested) + 1, 'candidate_total': timing_limit(self.adapter) + 1,
                      'activity': 'applying'})
         tested[index] = self.screen(index)
         return tested[index]
@@ -1679,7 +1690,7 @@ class ShareJob(Job):
         each edge fails or reaches the bank edge. Isolated clean timings are too marginal to
         stop for, so they are chosen only after every timing has been screened.
         """
-        if 0 <= seed <= 31 and seed not in tested and self.probe(tested, seed):
+        if 0 <= seed <= timing_limit(self.adapter) and seed not in tested and self.probe(tested, seed):
             bank = seed // 16 * 16
             for step in (1, -1):
                 index = seed + step
@@ -1688,7 +1699,7 @@ class ShareJob(Job):
                     if not clean:
                         break
                     index += step
-        for index in SHARE_CANDIDATES:
+        for index in range(timing_limit(self.adapter), -1, -1):
             if self.bounded(tested, seed):
                 return
             if index not in tested:
@@ -1786,7 +1797,7 @@ class ShareJob(Job):
                 # Same timing with equal or stronger evidence: nothing to save. A manual or
                 # public profile at the same timing is upgraded to share evidence.
                 try:
-                    changed = validate_profile(active, self.adapter.identity) != chosen
+                    changed = validate_profile(active, self.adapter.identity, timing_limit(self.adapter)) != chosen
                 except CalibrationError:
                     pass
             self.update({'phase': 'saving', 'candidate': chosen})
@@ -1801,7 +1812,7 @@ class ShareJob(Job):
                 self.adapter.write('accept')
 
             if changed:
-                self.store.save(profile, self.adapter.identity, accept)
+                self.store.save(profile, self.adapter.identity, accept, maximum=timing_limit(self.adapter))
             else:
                 # Same timing as the saved profile: keep both files byte-for-byte.
                 accept()
@@ -2090,14 +2101,14 @@ class PublicRepairJob(DiagnosticJob):
         previous = self.store.load('previous')
         if previous is not None:
             try:
-                index = validate_profile(previous, self.adapter.identity)
+                index = validate_profile(previous, self.adapter.identity, timing_limit(self.adapter))
             except CalibrationError as error:
                 logging.getLogger('ethernet-calibration').warning(
                     'Previous calibration cannot provide a timing hint: %s', error)
             else:
                 if index != original:
                     preferred.append(index)
-        return preferred + [index for index in range(32)
+        return preferred + [index for index in range(timing_limit(self.adapter) + 1)
                             if index != original and index not in preferred]
 
     def recover_start(self, lease, initial_cap, index, error):
@@ -2190,10 +2201,13 @@ class PublicRepairJob(DiagnosticJob):
             lease.start()
             original = self.adapter.capabilities()['index']
             candidates = self.candidates(original)
+            # Fit all four banks and both full verification runs in the same
+            # 256 MiB public download allowance. Keep legacy screens unchanged.
+            screen_seconds = 2 if timing_limit(self.adapter) == 63 else 3
             for position, index in enumerate(candidates, 1):
                 if self.cancel.is_set():
                     raise Cancelled('Public repair cancelled')
-                self.reserve(3)
+                self.reserve(screen_seconds)
                 self.update({'phase': 'public_scanning', 'candidate': index,
                              'candidate_number': position, 'candidate_total': len(candidates),
                              'activity': 'applying',
@@ -2207,7 +2221,7 @@ class PublicRepairJob(DiagnosticJob):
                 except RecoveryTimeout as error:
                     lease = self.recover_start(lease, initial_cap, index, error)
                     continue
-                screen = self.measure(3)
+                screen = self.measure(screen_seconds)
                 if screen['state'] == 'corruption':
                     continue
                 if screen['state'] != 'no_errors':
@@ -2250,7 +2264,7 @@ class PublicRepairJob(DiagnosticJob):
                         raise Cancelled('Public repair cancelled before saving')
                     self.adapter.write('accept')
 
-                self.store.save(profile, self.adapter.identity, accept)
+                self.store.save(profile, self.adapter.identity, accept, maximum=timing_limit(self.adapter))
                 accepted = True
                 self.update({'phase': 'public_complete', 'index': index,
                              'kind': 'public_error_checked', 'gigabit_verified': False,

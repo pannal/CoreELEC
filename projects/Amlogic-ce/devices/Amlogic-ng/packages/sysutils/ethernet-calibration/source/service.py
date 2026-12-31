@@ -16,7 +16,7 @@ import time
 from calibration import (CalibrationError, Cancelled, CRCError, DiagnosticJob, Health, HEALTH_SETTLE_SECONDS,
                          HTTPS_BACKEND,
                          Inconclusive, Job, ProfileStore, PublicRepairJob, SHARE_BACKEND, SHARE_KIND,
-                         ShareJob, adapters, endpoint, validate_profile)
+                         ShareJob, adapters, endpoint, timing_limit, validate_profile)
 
 SOCKET_PATH = Path('/run/ethernet-calibration/control')
 BOOT_STATUS = Path('/run/ethernet-calibration-boot.json')
@@ -77,7 +77,7 @@ def apply_profile():
         if len(matching) != 1:
             raise CalibrationError('Saved profile has no matching supported adapter/backend')
         adapter = matching[0]
-        index = validate_profile(profile, adapter.identity)
+        index = validate_profile(profile, adapter.identity, timing_limit(adapter))
         adapter.write('profile ' + str(index))
         capabilities = adapter.capabilities()
         if capabilities.get('error'):
@@ -273,7 +273,7 @@ class Service:
             result['application_error'] = profile_error
         if profile is not None:
             try:
-                index = validate_profile(profile, adapter.identity)
+                index = validate_profile(profile, adapter.identity, timing_limit(adapter))
                 valid_profile = profile
                 if 'window' in profile:
                     profile_margin = ('reduced' if profile['window'][1] - profile['window'][0] < 2
@@ -317,6 +317,7 @@ class Service:
                              'gigabit_full': gigabit, 'carrier': link['carrier'],
                              'speed_mbps': link['speed_mbps']}
         result['profile'] = {'state': profile_state, 'index': capabilities['index']}
+        result['max_index'] = timing_limit(adapter)
         result['timing'] = {
             'index': capabilities['default_index'] if capabilities['index'] < 0 else capabilities['index'],
             'factory': capabilities['index'] < 0,
@@ -421,8 +422,8 @@ class Service:
         if action in ('clear', 'restore', 'manual'):
             index = request.get('index') if action == 'manual' else None
             if action == 'manual' and (
-                    type(index) is not int or not 0 <= index <= 31 or request.get('consent') is not True):
-                raise CalibrationError('Manual timing requires an index from 0 to 31 and explicit consent')
+                    type(index) is not int or not 0 <= index <= timing_limit(adapter) or request.get('consent') is not True):
+                raise CalibrationError('Manual timing requires a supported index and explicit consent')
             self.health.reset()
             self.job = None
             self.link_before = link_summary(adapter)
@@ -437,8 +438,8 @@ class Service:
 
     def control(self, action, adapter, index=None):
         if action == 'manual':
-            if type(index) is not int or not 0 <= index <= 31:
-                raise CalibrationError('Manual timing index must be from 0 to 31')
+            if type(index) is not int or not 0 <= index <= timing_limit(adapter):
+                raise CalibrationError('Manual timing index is outside the driver range')
             before = adapter.capabilities()
             if before['lease'] or before.get('error'):
                 raise CalibrationError('Existing Ethernet timing transaction/error must be resolved first')
@@ -461,7 +462,8 @@ class Service:
                              'index': index, 'kind': 'manual_unverified'})
             try:
                 # Driver first: an interrupted save must never leave an unapplied timing for boot.
-                self.store.save(profile, adapter.identity, apply, apply_first=True, commit=record)
+                self.store.save(profile, adapter.identity, apply, apply_first=True, commit=record,
+                                maximum=timing_limit(adapter))
             except (OSError, CalibrationError) as error:
                 if applied:
                     try:
@@ -483,7 +485,7 @@ class Service:
             try:
                 previous = self.store.load()
                 if previous is not None:
-                    validate_profile(previous, adapter.identity)
+                    validate_profile(previous, adapter.identity, timing_limit(adapter))
             except CalibrationError as error:
                 log.warning('Clearing invalid calibration profile at user request: %s', error)
                 previous = None
@@ -492,7 +494,7 @@ class Service:
                 try:
                     older = self.store.load('previous')
                     if older is not None and older.get('schema') == 1:
-                        validate_profile(older, adapter.identity)
+                        validate_profile(older, adapter.identity, timing_limit(adapter))
                         preserve_lan = True
                 except CalibrationError as error:
                     log.warning('Previous profile is not verified LAN history: %s', error)
@@ -516,7 +518,7 @@ class Service:
             return
         if action == 'restore':
             profile = self.store.load('previous')
-            index = validate_profile(profile, adapter.identity)
+            index = validate_profile(profile, adapter.identity, timing_limit(adapter))
             old_index = adapter.capabilities()['index']
             # Only save the restored timing once the link is back, so a reboot mid-check cannot
             # keep a timing that never reconnected.
@@ -527,7 +529,7 @@ class Service:
                 if (capabilities.get('error') or capabilities['index'] != index or
                         capabilities.get('lease') or not capabilities['applied']):
                     raise CalibrationError('Saved Ethernet setting was not applied')
-                self.store.save(profile, adapter.identity, lambda: None)
+                self.store.save(profile, adapter.identity, lambda: None, maximum=timing_limit(adapter))
             except (OSError, CalibrationError) as error:
                 # A slower link after a timing change is reported as observed.
                 slow = slow_link(adapter)

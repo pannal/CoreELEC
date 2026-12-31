@@ -46,7 +46,8 @@ struct meson_dwmac {
     struct delayed_work calibration_timeout;
     bool calibration_lease, calibration_applied, calibration_suspending;
     unsigned long calibration_expires;
-    int calibration_index, calibration_accepted;
+    bool calibration_phy_pending;
+    int calibration_error, calibration_index, calibration_accepted;
     void *dev;
 };
 struct platform { void *bsp_priv; };
@@ -361,7 +362,8 @@ struct meson_dwmac {
     struct delayed_work calibration_timeout, calibration_reopen;
     bool calibration_lease, calibration_applied, calibration_suspending;
     bool calibration_reopen_pending, calibration_supported;
-    int calibration_reopen_attempts;
+    bool calibration_phy_pending;
+    int calibration_phy_page, calibration_reopen_attempts;
     unsigned long calibration_expires;
     int calibration_error, calibration_index, calibration_accepted, calibration_interface;
     int calibration_rejected;
@@ -390,7 +392,9 @@ static unsigned int external_invert_flag;
 static void *system_wq;
 static unsigned long jiffies = 1000;
 static u32 regs[2], page, rx_delay, tx_delay;
-static int mdio_error;
+#define time_before(a,b) ((long)((a)-(b)) < 0)
+static int mdio_error, rx_fail, page_fail;
+static bool ignore_write;
 static int depth, opens, open_failures, writes, errors, sleeps;
 static int timeout_arms, timeout_cancels, reopen_arms, reopen_cancels;
 static void rtnl_lock(void) { assert(depth++ == 0); }
@@ -405,7 +409,15 @@ static int phy_read(struct phy_device *p, int reg) {
     return 0;
 }
 static int phy_write(struct phy_device *p, int reg, int value) {
-    assert(p->lock.held && reg == 0x1f);
+    assert(p->lock.held);
+    if (reg == 0x15) {
+        assert(page == 0xd08);
+        if (!ignore_write) rx_delay = value;
+        if (rx_fail) { rx_fail--; return -EIO; }
+        return 0;
+    }
+    assert(reg == 0x1f);
+    if (value != 0xd08 && page_fail) { page_fail--; return -EIO; }
     page = value;
     return 0;
 }
@@ -491,7 +503,78 @@ int main(int argc, char **argv) {
     dw.calibration_index = dw.calibration_accepted = 30;
     dw.calibration_rejected = -1;
     dw.calibration_applied = true;
-    if (!strcmp(c, "firstopen")) {
+    if (!strcmp(c, "allbanks")) {
+        char buf[PAGE_SIZE];
+        ce_calibration_show(&device, NULL, buf);
+        assert(strstr(buf, "\"max_index\":63"));
+        page = 7; rx_delay = 0xa051;
+        assert(!command("begin"));
+        for (int i = 0; i < 64; ++i) {
+            snprintf(buf, sizeof(buf), "set %d", i);
+            assert(!command(buf));
+            assert(regs[0] == ((i / 16 == 1 || i / 16 == 2) ? 0x1629 : 0x1621));
+            assert(regs[1] == (i % 16) << 16);
+            assert(rx_delay == (i < 32 ? 0xa051 : 0xa059) && page == 7);
+        }
+        assert(command("set 64") == -EINVAL && dw.calibration_index == 63);
+        assert(!command("restore") && dw.calibration_index == 30);
+        assert(page == 7 && rx_delay == 0xa051 && !dw.calibration_lease && !opens);
+        assert(!command("profile 39") && !command("default") && rx_delay == 0xa051);
+        dw.calibration_default_index = 39;
+        rx_delay |= BIT(3);
+        assert(!command("profile 23") && rx_delay == 0xa051);
+        assert(!command("default") && rx_delay == 0xa059);
+    } else if (!strcmp(c, "rxerrors")) {
+        page = 4;
+        assert(!command("begin"));
+        tx_delay = BIT(8);
+        assert(command("set 39") == -EOPNOTSUPP && !writes && !rx_delay);
+        tx_delay = 0; ignore_write = true;
+        assert(command("set 39") == -EIO && !rx_delay && page == 4 && !writes);
+        ignore_write = false; rx_fail = 1;
+        assert(command("set 39") == -EIO && !rx_delay && page == 4 && !writes);
+        assert(command("accept") == -EINVAL && dw.calibration_accepted == 30);
+        page_fail = 2;
+        assert(command("set 39") == -EIO && !rx_delay && !writes);
+        assert(dw.calibration_phy_pending && command("set 5") == -EBUSY);
+        assert(!command("restore") && page == 4 && !dw.calibration_phy_pending);
+        rx_fail = 2;
+        assert(command("profile 39") == -EIO && dw.calibration_lease);
+        assert(!command("restore") && !dw.calibration_lease && !rx_delay);
+    } else if (!strcmp(c, "rxwatchdog")) {
+        assert(!command("begin") && !command("set 39") && rx_delay == BIT(3));
+        mdio_error = -EIO;
+        assert(command("restore") == -EIO && dw.calibration_lease);
+        jiffies = dw.calibration_expires;
+        meson_calibration_expire(&dw.calibration_timeout.work);
+        assert(dw.calibration_lease && rx_delay == BIT(3) && dw.calibration_expires > jiffies);
+        mdio_error = 0; rx_fail = 2;
+        jiffies = dw.calibration_expires;
+        meson_calibration_expire(&dw.calibration_timeout.work);
+        assert(dw.calibration_lease && !dw.calibration_applied && dw.calibration_phy_pending);
+        jiffies = dw.calibration_expires;
+        meson_calibration_expire(&dw.calibration_timeout.work);
+        assert(!dw.calibration_lease && !rx_delay && dw.calibration_index == 30);
+    } else if (!strcmp(c, "rxopen")) {
+        dw.calibration_supported = true;
+        ndev.up = false; priv.calibration_open = false;
+        assert(!command("profile 39") && !rx_delay);
+        open_hook = meson_calibration_init;
+        rtnl_lock();
+        assert(!dev_open(&ndev));
+        rtnl_unlock();
+        assert(dw.calibration_applied && rx_delay == BIT(3));
+        assert(regs[0] == 0x1629 && regs[1] == 7 << 16);
+        rx_delay = 0; page_fail = 2;
+        rtnl_lock();
+        assert(!meson_calibration_init(&dw, &phy));
+        rtnl_unlock();
+        assert(dw.calibration_phy_pending && dw.calibration_lease);
+        jiffies = dw.calibration_expires;
+        meson_calibration_expire(&dw.calibration_timeout.work);
+        assert(!dw.calibration_phy_pending && !dw.calibration_lease && !page);
+        assert(dw.calibration_index == 39 && rx_delay == BIT(3));
+    } else if (!strcmp(c, "firstopen")) {
         char buf[PAGE_SIZE];
         /* Boot stages the saved timing while down; the PHY then adds its own delay. */
         ndev.up = false; priv.calibration_open = false; dw.calibration_supported = true;
@@ -918,12 +1001,14 @@ class DriverTests(unittest.TestCase):
             if 'static int meson_calibration_reopen(' in meson:
                 programs['switching'] = SWITCHING + ''.join(
                     line + '\n' for line in meson.splitlines() if line.startswith('#define CALIBRATION_')) + ''.join(function(meson, signature) for signature in (
-                    'static int meson_calibration_check(', 'static void meson_calibration_write(',
+                    'static u32 meson_calibration_mc(', 'static int meson_calibration_check(',
+                    'static void meson_calibration_write(',
                     'static int meson_calibration_init(',
                     'static bool meson_calibration_stopped(', 'static void meson_calibration_reopen_done(',
                     'static int meson_calibration_reopen(', 'static int meson_calibration_switch(',
                     'static int meson_calibration_restore(', 'static void meson_calibration_retry(',
-                    'static ssize_t ce_calibration_show(', 'static ssize_t ce_calibration_store(',
+                    'static void meson_calibration_expire(', 'static ssize_t ce_calibration_show(',
+                    'static ssize_t ce_calibration_store(',
                     'static int meson6_dwmac_resume(') if signature in meson) + SWITCHING_CASES
             ethtool = (root / 'stmmac_ethtool.c').read_text()
             programs['ethtool'] = ETHTOOL + ''.join(function(ethtool, signature) for signature in (
@@ -970,6 +1055,11 @@ class DriverTests(unittest.TestCase):
                                  capture_output=True, preexec_fn=no_core)
             self.assertEqual(old.returncode == 0, reference_passes,
                              'Negative control did not distinguish previous driver')
+
+    def test_vendor_rx_banks_and_recovery(self):
+        for case in ('allbanks', 'rxerrors', 'rxwatchdog', 'rxopen'):
+            with self.subTest(case=case):
+                self.check('switching', case)
 
     def test_entered_watchdog_does_not_expire_renewed_lease(self):
         self.check('watchdog', 'renew')

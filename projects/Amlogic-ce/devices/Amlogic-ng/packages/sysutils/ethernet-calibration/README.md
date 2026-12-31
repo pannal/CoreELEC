@@ -8,8 +8,8 @@ Fix Ethernet action. Timing distinguishes factory (raw -1, effective index
 Focused timing help describes saved evidence, including manual/unverified and
 public/no-gigabit limits. Neither saved timing nor manual entry implies health.
 
-**Set Ethernet timing manually** accepts indices 0-31, including 0, through the
-visible-Cancel numeric dialog. It is available only inside the calibration
+**Set Ethernet timing manually** accepts indices 0–63 when the driver
+advertises `max_index=63`. Older drivers retain the 0–31 range. It is available only inside the calibration
 action menu. After explicit disruption/unverified consent,
 the native service transactionally saves schema 3 and applies the selected timing
 at startup, labeled **manually set - not verified**. It does not run a traffic
@@ -74,9 +74,9 @@ as `no_traffic` or `too_slow` with nothing changed, because that says nothing
 about the timing. The one exception is a slow share right after recent CRC on
 the same timing (within 180 seconds): the search then runs.
 
-The search screens from 31 down to 0 and stops at the first bounded clean
-window: two or more adjacent clean timings within one half (0-15 or 16-31) whose
-edges are a rejected timing or the edge of the half. If the saved timing (else
+The search works down from the highest supported index to 0. It stops at
+the first run of at least two adjacent clean timings in one bank of 16,
+bounded on both sides by a rejected timing or the edge of the bank. If the saved timing (else
 the current one) screens clean it is tried first and its neighbours are screened
 outwards until both edges are confirmed. A single isolated clean timing is too
 marginal to stop for; it is chosen only if the whole range finds nothing wider.
@@ -189,7 +189,7 @@ stopped answering) the current timing is kept and the result is inconclusive
 (`too_slow`, `unreachable` or `unverified`). CRC counters are still checked when
 iperf3 times out or prints malformed output, so a probe that fails with new CRC
 errors counts as corruption whatever iperf3 reports, and the scan goes ahead.
-The scan covers timing indices 0-31 in separate inversion banks, prefers the
+The scan covers all supported indices in separate banks of 16, prefers the
 widest clean window and selects its lower midpoint when at least three indices
 are clean. A one- or two-index window is also usable: prefer the current timing
 if it is clean, otherwise its lower midpoint. Wider windows always win; ties
@@ -263,8 +263,8 @@ without trying to hide inconclusive measurements.
 Public repair first checks the current setting at 10 Mbps for 20 seconds,
 about 25 MB. If no CRC corruption is observed, it does not change or save timing.
 Only measured hardware CRC triggers a temporary, guarded timing search over
-supported indices 0-31. Candidates get three-second receive screens; corrupt
-candidates terminate early. A promising candidate must then pass two complete
+the supported indices. Receive screens last two seconds on drivers with 64 timings
+and three seconds on older drivers. Corruption ends a screen early. A promising candidate must then pass two complete
 20-second receive checks, with the timing re-applied between them. Each full check needs
 at least 20 MB, 18-21 seconds, an actual 8-12 Mbps receive rate, zero CRC, and matching
 onboard interface/source/index/generation evidence. Public congestion, busy
@@ -293,8 +293,8 @@ when the original runtime state is release-default rather than a selected index.
 The bounded receiver stops at each duration or requested payload and independently
 enforces 32 MiB per attempt. The whole job reserves full next-attempt payloads
 before starting, including both final rounds together, with a 256 MiB hard payload
-budget and 20-minute wall deadline. An initial check, all 32 short screens and one
-two-round verification request about 195 MB; early corruption often uses less.
+budget and 20-minute wall deadline. An initial check, up to 64 short screens and one
+two-round verification request at most 235 MB. Early corruption often uses less.
 Reservations still count failed/short attempts, so late failures cannot bypass
 the budget. Control messages are separately bounded.
 TCP headers, retransmissions and unrelated interface traffic are not test
@@ -303,7 +303,9 @@ profile state. Passing an unchanged current setting does not authorize saving.
 Public evidence cannot turn live health green by itself. Too little traffic, a server that
 ignores the rate, unsupported protocol/authentication, and changed link/source
 or generation are reported honestly.
-LAN jobs allow 320 seconds / 48 GiB including the initial probe and any retry.
+LAN jobs allow 320 seconds of traffic and 48 GiB including the initial probe and any retry.
+With all 64 timings available, the extra 32 probes add 64 seconds and 16 GB
+to those limits. The wall deadline stays the same.
 This covers the probe, a full scan and two narrow
 attempts, or the probe, the full current-timing tests, a full scan and
 verification attempts while the budget allows. Full verification rounds must fit the remaining budget before starting
@@ -402,10 +404,18 @@ return busy until it reopens. A timing command during that wait is applied by
 the retry; if the retry fails, the command is refused and not left staged.
 This checked resume path is gated on the registered calibration callback;
 other adapters retain their vendor resume path.
-If the PHY reports its own receive delay when the interface opens, a saved timing
-is not used: the factory timing is applied, the open still succeeds, and status
-reports the refused index in `rejected` (-1 when nothing was refused). Settings
-explains this and offers clearing the saved timing.
+The vendor index selects the MAC delay tap modulo 16. Indices 16–47
+invert the gigabit clock. Indices 32–63 also enable the RTL8211F's 2 ns
+receive delay. For example, 39 uses the same MAC timing as 23 with the PHY
+delay enabled. The factory index remains the default.
+
+The driver checks the expected PHY delay before applying a candidate.
+Unexpected RX or TX delay on open causes a fallback to factory timing and
+the status reports the refused index in `rejected`. When changing RX banks,
+the driver reads back the new delay before programming the MAC. Rollback
+restores the original delay and register page. If that fails, the watchdog
+keeps the lease and retries. Register readback alone cannot establish
+that a timing is reliable under traffic.
 
 The initial backend recognizes only `g12b_AM6b_b4g`. Its vendor DT omits
 `phy-mode`; the driver preserves that known legacy interface representation

@@ -218,6 +218,29 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(cal.choose_window({28, 29, 30, 31}), (29, [28, 31]))
         self.assertEqual(cal.choose_window({1, 2, 3, 28, 29, 30}, 29), (29, [28, 30]))
 
+    def test_new_rx_banks_are_independent(self):
+        for edge in (15, 31, 47):
+            clean = {edge - 1, edge, edge + 1, edge + 2}
+            self.assertEqual(cal.choose_window(clean), (edge - 1, [edge - 1, edge]))
+            self.assertEqual(cal.ShareJob.segment(dict.fromkeys(clean, True), edge + 1),
+                             [edge + 1, edge + 2])
+            saved = dict(profile(edge), window=[edge - 1, edge + 2])
+            with self.assertRaises(cal.CalibrationError):
+                cal.validate_profile(saved, saved['identity'])
+
+    def test_only_explicit_capability_enables_new_banks(self):
+        with tempfile.TemporaryDirectory() as path, mock.patch.object(cal, 'DT_ROOT', Path(path)):
+            root = Path(path)
+            for name, value in [('model', 'UGOOS AM6B'), ('amlogic-dt-id', 'g12b_AM6b_b4g'),
+                                ('address', '00:00:00:00:00:00')]:
+                (root / name).write_text(value)
+            for value in (None, 31, 32, 63, 64, '63', True):
+                cap = dict(backend=cal.BACKEND, abi=1)
+                if value is not None:
+                    cap['max_index'] = value
+                (root / 'ce_calibration').write_text(json.dumps(cap))
+                self.assertEqual(cal.timing_limit(cal.Adapter(root)), 63 if value == 63 else 31)
+
     def test_narrow_windows_prefer_current_but_wider_windows_win(self):
         self.assertEqual(cal.choose_window({31}), (31, [31, 31]))
         self.assertEqual(cal.choose_window({30, 31}, 31), (31, [30, 31]))
@@ -309,7 +332,11 @@ class PolicyTests(unittest.TestCase):
         for changed in ({'backend': 'other'},):
             with self.assertRaises(cal.CalibrationError):
                 cal.validate_profile(saved, changed)
-        for index in (-1, 32, True):
+        for index in (32, 39, 63):
+            self.assertEqual(cal.validate_profile(profile(index), saved['identity']), index)
+            with self.assertRaises(cal.CalibrationError):
+                cal.validate_profile(profile(index), saved['identity'], 31)
+        for index in (-1, 64, True):
             with self.assertRaises(cal.CalibrationError):
                 cal.validate_profile(profile(index), saved['identity'])
 
@@ -320,6 +347,14 @@ class TransactionTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.store = cal.ProfileStore(self.temporary.name)
         self.adapter = FakeAdapter()
+
+    def test_legacy_save_preserves_restorable_fallback_after_downgrade(self):
+        self.store.replace('active', profile(39))
+        self.store.replace('previous', profile(20))
+        self.store.save(profile(7), self.adapter.identity, lambda: None, maximum=31)
+        self.assertEqual(self.store.load('previous'), profile(20))
+        with self.assertRaises(cal.CalibrationError):
+            self.store.save(profile(39), self.adapter.identity, lambda: None, maximum=31)
 
     def test_failed_driver_accept_restores_previous_profile(self):
         previous = profile(30)
@@ -1404,6 +1439,31 @@ class TransactionTests(unittest.TestCase):
         self.assertFalse(self.adapter.lease)
         self.assertIsNone(self.store.load())
 
+    def test_lan_verifies_midpoint_of_upper_window_and_restores_on_failure(self):
+        self.adapter.max_index = 63
+        job = self.job()
+        seen = []
+
+        def test(reverse, seconds, source):
+            if seconds == 2:
+                seen.append(self.adapter.index)
+                if self.adapter.index not in (38, 39, 40):
+                    raise cal.CandidateError('CRC')
+            return evidence()
+
+        with mock.patch.object(job, 'test', side_effect=test):
+            job.run()
+        self.assertEqual(seen[-64:], list(range(64)))
+        self.assertEqual(self.store.load()['index'], 39)
+        self.assertEqual(self.adapter.index, 39)
+        job = self.job()
+        with mock.patch.object(job, 'test', side_effect=cal.CandidateError('CRC')):
+            with self.assertRaises(cal.CalibrationError):
+                job.run()
+        self.assertEqual(self.adapter.index, 39)
+        self.assertFalse(self.adapter.lease)
+        self.assertEqual(self.store.load()['index'], 39)
+
     def test_clean_window_is_verified_and_saved_not_hardcoded(self):
         job = self.job()
 
@@ -1932,6 +1992,16 @@ class PublicRepairTests(unittest.TestCase):
                 mock.patch.object(self.job, 'measure', side_effect=self.measurement), \
                 mock.patch.object(cal, 'adapters', return_value=[self.adapter]):
             self.worker.run_job(self.job)
+
+    def test_last_upper_index_fits_public_budget_and_gets_two_full_checks(self):
+        self.adapter.max_index = 63
+        self.bad = set(range(63))
+        self.run_job()
+        self.assertEqual(self.worker.result['phase'], 'public_complete')
+        saved = self.store.load()
+        self.assertEqual(saved['index'], 63)
+        self.assertEqual([item['seconds'] for item in saved['verification']['rounds']], [20, 20])
+        self.assertLessEqual(self.job.reserved_bytes, 256 * 1024 ** 2)
 
     def test_crc_search_saves_first_twice_verified_public_profile_not_gigabit(self):
         self.store.replace('previous', self.original)
@@ -2608,9 +2678,9 @@ class ManualTimingTests(unittest.TestCase):
                 'index':index,'manually_set_at':1_700_000_000}
 
     def test_manual_schema_rejects_verification_claims_and_invalid_indexes(self):
-        for index in (0,31):
+        for index in (0, 31, 32, 39, 63):
             self.assertEqual(cal.validate_profile(self.manual(index),self.adapter.identity),index)
-        for change in ({'index':True},{'index':32},{'kind':'lan_gigabit'},
+        for change in ({'index':True},{'index':64},{'kind':'lan_gigabit'},
                        {'verification':{}},{'window':[28,31]},{'manually_set_at':True}):
             with self.subTest(change=change):
                 value=dict(self.manual(),**change)
@@ -2718,6 +2788,23 @@ class ManualTimingTests(unittest.TestCase):
                 self.worker.control('manual',self.adapter,31)
         self.assertEqual(slot_bytes(self.store),before)
         self.assertEqual(self.adapter.index,30)
+
+    def test_upper_manual_round_trip_and_legacy_boot(self):
+        self.adapter.max_index = 63
+        self.worker.control('manual', self.adapter, 63)
+        self.assertEqual(self.store.load()['index'], 63)
+        self.adapter.write('default')
+        with mock.patch.object(service, 'ProfileStore', return_value=self.store), \
+                mock.patch.object(service, 'adapters', return_value=[self.adapter]):
+            self.assertEqual(service.apply_profile(), 0)
+            self.assertEqual(self.adapter.index, 63)
+            self.assertEqual(self.worker.status()['max_index'], 63)
+            self.adapter.write('default')
+            self.adapter.max_index = 31
+            self.adapter.commands.clear()
+            service.apply_profile()
+            self.assertNotIn('profile 63', self.adapter.commands)
+            self.assertEqual(self.store.load()['index'], 63)
 
     def test_manual_boot_applies_offline_without_claiming_verified_status(self):
         self.store.replace('active',self.manual(31))
@@ -3635,6 +3722,14 @@ class ShareJobTests(unittest.TestCase):
         saved = self.store.load()
         self.assertEqual((saved['index'], saved['window']), (30, [30, 31]))
         self.assertTrue(self.updates[-1]['changed'])
+
+    def test_share_search_can_select_upper_window(self):
+        self.adapter.max_index = 63
+        self.adapter.good = {38, 39, 40}
+        self.job().run()
+        self.assertIn(63, self.sets())
+        self.assertEqual(self.store.load()['window'], [38, 40])
+        self.assertEqual(self.store.load()['index'], 39)
 
     def test_bank_edge_bounds_a_window_without_screening_the_other_bank(self):
         self.adapter.good = {16, 17, 18, 15, 14}
