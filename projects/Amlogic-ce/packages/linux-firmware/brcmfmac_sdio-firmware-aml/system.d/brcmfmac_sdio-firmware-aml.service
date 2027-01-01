@@ -6,6 +6,7 @@ After=dev-ttyS1.device
 
 [Service]
 Type=simple
-ExecStartPre=/usr/sbin/rfkill unblock bluetooth
+TimeoutStopSec=10
+ExecStartPre=/usr/lib/brcmfmac_sdio-firmware-aml/bt-sleep.sh rfkill-unblock
 ExecStart=/usr/bin/hciattach -n -s 115200 /dev/ttyS1 bcm43xx 2000000
-ExecStopPost=/usr/sbin/rfkill block bluetooth
+ExecStopPost=/usr/lib/brcmfmac_sdio-firmware-aml/bt-sleep.sh rfkill-block
