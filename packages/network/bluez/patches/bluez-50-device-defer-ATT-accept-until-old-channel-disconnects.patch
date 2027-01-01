@@ -1,0 +1,163 @@
+From: Primez <primez-x@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 17:35:00 -0700
+Subject: [PATCH] device: defer ATT accept until old channel disconnects
+
+btio accepts incoming LE ATT channels at G_PRIORITY_HIGH, while the
+hang-up watch for an existing ATT channel runs at G_PRIORITY_DEFAULT_IDLE.
+If an LE link drops and the peer reconnects before bluetoothd processes
+the old channel hang-up, device_attach_att() hits the EATT channel limit
+and closes the new channel, causing the kernel to drop the new link.
+
+When the existing ATT fd already reports POLLHUP or POLLERR and the
+incoming channel is the fixed LE ATT CID, defer device_attach_att() to
+G_PRIORITY_LOW so the old channel teardown runs first. Track the pending
+idle source on struct btd_device without taking an extra device reference
+and cancel the source in device_remove() and device_free() so the
+deferred callback cannot outlive the borrowed device->adapter pointer.
+
+---
+diff -urN bluez-5.87-orig/src/device.c bluez-5.87/src/device.c
+--- a/src/device.c	2026-07-03 09:31:24.000000000 -0600
++++ b/src/device.c	2026-12-31 17:36:02.027241045 -0700
+@@ -23,6 +23,7 @@
+ #include <dirent.h>
+ #include <time.h>
+ #include <limits.h>
++#include <poll.h>
+ #include <sys/stat.h>
+ 
+ #include <glib.h>
+@@ -306,6 +307,7 @@
+ 
+ 	uint32_t	auth_failures;
+ 	guint		auth_retry_id;
++	guint		att_accept_id;
+ };
+ 
+ static const uint16_t uuid_list[] = {
+@@ -922,6 +924,11 @@
+ 		sdp_list_free(device->tmp_records,
+ 					(sdp_free_func_t) sdp_record_free);
+ 
++	if (device->att_accept_id > 0) {
++		g_source_remove(device->att_accept_id);
++		device->att_accept_id = 0;
++	}
++
+ 	if (device->disconn_timer)
+ 		timeout_remove(device->disconn_timer);
+ 
+@@ -5478,6 +5485,11 @@
+ {
+ 	DBG("Removing device %s", device->path);
+ 
++	if (device->att_accept_id > 0) {
++		g_source_remove(device->att_accept_id);
++		device->att_accept_id = 0;
++	}
++
+ 	if (device->auth_retry_id) {
+ 		device->auth_retry_id = 0;
+ 		timeout_remove(device->auth_retry_id);
+@@ -6531,6 +6543,78 @@
+ 	return true;
+ }
+ 
++struct att_accept {
++	struct btd_device *dev;
++	GIOChannel *io;
++};
++
++static gboolean att_accept_deferred(gpointer user_data)
++{
++	struct att_accept *accept = user_data;
++
++	accept->dev->att_accept_id = 0;
++	device_attach_att(accept->dev, accept->io);
++
++	return FALSE;
++}
++
++static void att_accept_free(gpointer user_data)
++{
++	struct att_accept *accept = user_data;
++
++	g_io_channel_unref(accept->io);
++	free(accept);
++}
++
++static bool att_hung_up(struct bt_att *att)
++{
++	struct pollfd pfd = { .fd = bt_att_get_fd(att) };
++
++	if (pfd.fd < 0)
++		return false;
++
++	return poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR));
++}
++
++/*
++ * Accept an incoming ATT channel.
++ *
++ * btio accepts at G_PRIORITY_HIGH, but the hang-up of an old ATT channel
++ * is handled at G_PRIORITY_DEFAULT_IDLE. If an LE link drops and the peer
++ * reconnects before bluetoothd runs, for example while bluetoothd is
++ * frozen during system suspend, the new link's fixed ATT channel is
++ * accepted while the device still holds the dead bt_att. The channel then
++ * hits the channel limit, is closed, and the kernel drops the new link.
++ * Let the old channel's disconnection run first.
++ */
++void device_accept_att(struct btd_device *dev, GIOChannel *io)
++{
++	struct att_accept *accept;
++	uint16_t cid;
++
++	if (!dev->att || !att_hung_up(dev->att) ||
++			!bt_io_get(io, NULL, BT_IO_OPT_CID, &cid,
++						BT_IO_OPT_INVALID) ||
++			cid != BT_ATT_CID) {
++		device_attach_att(dev, io);
++		return;
++	}
++
++	DBG("Old ATT channel not disconnected yet, deferring new channel");
++
++	if (dev->att_accept_id > 0) {
++		g_source_remove(dev->att_accept_id);
++		dev->att_accept_id = 0;
++	}
++
++	accept = new0(struct att_accept, 1);
++	accept->dev = dev;
++	accept->io = g_io_channel_ref(io);
++
++	dev->att_accept_id = g_idle_add_full(G_PRIORITY_LOW,
++				att_accept_deferred, accept, att_accept_free);
++}
++
+ static void att_connect_cb(GIOChannel *io, GError *gerr, gpointer user_data)
+ {
+ 	struct btd_device *device = user_data;
+diff -urN bluez-5.87-orig/src/device.h bluez-5.87/src/device.h
+--- a/src/device.h	2026-07-03 09:31:24.000000000 -0600
++++ b/src/device.h	2026-12-31 17:36:02.027241045 -0700
+@@ -79,6 +79,7 @@
+ void btd_device_gatt_set_service_changed(struct btd_device *device,
+ 						uint16_t start, uint16_t end);
+ bool device_attach_att(struct btd_device *dev, GIOChannel *io);
++void device_accept_att(struct btd_device *dev, GIOChannel *io);
+ void btd_device_add_uuid(struct btd_device *device, const char *uuid);
+ void device_add_eir_uuids(struct btd_device *dev, struct queue *uuids);
+ void device_set_manufacturer_data(struct btd_device *dev, struct queue *queue,
+diff -urN bluez-5.87-orig/src/gatt-database.c bluez-5.87/src/gatt-database.c
+--- a/src/gatt-database.c	2026-07-03 09:31:24.000000000 -0600
++++ b/src/gatt-database.c	2026-12-31 17:36:02.027241045 -0700
+@@ -676,7 +676,7 @@
+ 	if (!device)
+ 		return;
+ 
+-	device_attach_att(device, io);
++	device_accept_att(device, io);
+ }
+ 
+ static void gap_device_name_read_cb(struct gatt_db_attribute *attrib,
