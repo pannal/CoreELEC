@@ -22,4 +22,12 @@ makeinstall_target() {
   done
   ln -sr bcm4335_V0343.0353.hcd bcm4335a0.hcd 2>/dev/null || true
   ln -sr bcm4335_V0343.0353.hcd BCM4335A0.hcd 2>/dev/null || true
+
+  mkdir -p ${INSTALL}/usr/lib/brcmfmac_sdio-firmware-aml
+  cp -P ${PKG_DIR}/scripts/bt-sleep.sh ${INSTALL}/usr/lib/brcmfmac_sdio-firmware-aml/bt-sleep.sh
+  chmod 0755 ${INSTALL}/usr/lib/brcmfmac_sdio-firmware-aml/bt-sleep.sh
+}
+
+post_install() {
+  enable_service brcmfmac_sdio-firmware-aml-suspend.service
 }

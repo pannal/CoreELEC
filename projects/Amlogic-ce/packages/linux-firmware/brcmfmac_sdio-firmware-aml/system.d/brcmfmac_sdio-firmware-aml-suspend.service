@@ -1,0 +1,15 @@
+[Unit]
+Description=Suspend and resume Broadcom UART Bluetooth
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=45
+TimeoutStopSec=60
+ExecStart=/usr/lib/brcmfmac_sdio-firmware-aml/bt-sleep.sh pre
+ExecStop=/usr/lib/brcmfmac_sdio-firmware-aml/bt-sleep.sh post
+
+[Install]
+WantedBy=sleep.target
